@@ -1,0 +1,17 @@
+.venv/
+.cache/
+.scratch/
+artifacts/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.env
+.env.*
+*.autosave.interacti
+*.interacti
+!examples/**/*.interacti

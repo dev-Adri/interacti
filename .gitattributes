@@ -1,0 +1,10 @@
+*.step -text -diff
+*.stp -text -diff
+*.iges -text -diff
+*.igs -text -diff
+*.brep -text -diff
+*.stl -text -diff
+*.glb -text -diff
+*.gltf -text -diff
+*.interacti -text -diff
+*.png -text -diff
