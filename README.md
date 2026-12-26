@@ -1,18 +1,25 @@
-# Interacti
+<p align="center">
+  <img src="docs/images/interacti.png" width="144" alt="Interacti logo">
+</p>
 
-**A native Linux desktop workbench for multi-body physics experiments.** Build or import parts, connect them with joints, press **Space** to simulate, and drag parts while they move. Interacti is built with Python, Qt and OpenGL, and simulated by [MuJoCo](https://mujoco.org). It runs locally, and its optional AI assistant is off by default.
+<h1 align="center">Interacti</h1>
 
-Read the [user guide](docs/guide.md) for the full controls, or see [contributors](CONTRIBUTORS.md).
+<p align="center"><strong>A native Linux desktop workbench for multi-body physics experiments.</strong><br>
+Build or import parts, connect them with joints, press <strong>Space</strong> to simulate, and drag parts while they move.</p>
+
+<p align="center">
+  <a href="#quick-setup-linux">Setup</a> ·
+  <a href="#new-user-workflow">Workflow</a> ·
+  <a href="#examples-and-cad">Examples</a> ·
+  <a href="docs/guide.md">User guide</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+Interacti is built with Python, Qt and OpenGL, and simulated by [MuJoCo](https://mujoco.org). It runs locally, and its optional AI assistant is off by default.
 
 > **Not for safety-critical or medical use.** Results are approximations, meant for exploring ideas.
 
 ![Interacti showing the Mechanism playground with a slider-crank, spring mass, pendulum and domino run](docs/images/playground.png)
-
-## Adjust a joint
-
-![Direct limit editing on the Index PIP joint, with the selected joint's limit knobs and the Limits panel in the Inspector](docs/images/limits.png)
-
-Select a joint in the 3D view or Scene tree, or double-click it to select it and open its details in the **Inspector**. With a transform tool active (**M**, **R** or **S**), drag the limit knobs, arc ends, rail or cone directly in the 3D view; changes update the Inspector live. Limit drag knobs appear only for the selected joint. Hold **Shift** while dragging to snap (15° or 1 mm by default, or the chosen **Snap size**). Press **Esc** to cancel a drag. In crowded scenes only the selection's joints are drawn; enable **View > Show > Show all joints** to show them all.
 
 ## What you can do
 
@@ -21,15 +28,6 @@ Select a joint in the 3D view or Scene tree, or double-click it to select it and
 - Edit scenes visually, use pose sliders and presets, and plot live motion traces.
 - Open editable examples, including the Mechanism playground and the passive finger exoskeleton.
 - Work offline except when you explicitly allow the optional AI assistant to send a request.
-
-## New user workflow
-
-1. Start Interacti and open the *Mechanism playground* example, or press **Ctrl+N** for a new scene.
-2. Add parts with **A**. Move and rotate them with **M** and **R**, and press **T** to make a part static.
-3. Connect parts with **C**, or use **P** to mate a hole, shaft or flat side on two parts.
-4. Select a part or joint in the 3D view or Scene tree to edit it in the **Inspector**. Double-click a joint to open its details. Drag limit handles directly on a selected joint in the 3D view. The Inspector and handles stay in sync without restarting.
-5. New scenes start with simulation **OFF** and gravity **OFF** so parts stay where you place them. Press **Shift+G** to turn gravity on, **Space** to run, and **Ctrl+S** to save.
-6. Turn the simulation off to edit the resting pose on screen. **Home** resets to the start pose.
 
 ## Quick setup (Linux)
 
@@ -40,6 +38,8 @@ You need Linux with a graphical desktop and OpenGL 3.3, plus [`uv`](https://docs
 ```
 
 The first run creates a private `.venv` and downloads the libraries. Later runs start directly and work offline.
+
+Open a project, import a part or start from a preset.
 
 ```sh
 ./run.sh project.interacti        # open a project
@@ -56,6 +56,21 @@ If the 3D view cannot start, update your graphics driver, or try software render
 ```sh
 LIBGL_ALWAYS_SOFTWARE=1 ./run.sh
 ```
+
+## New user workflow
+
+1. Start Interacti and open the *Mechanism playground* example, or press **Ctrl+N** for a new scene.
+2. Add parts with **A**. Move and rotate them with **M** and **R**, and press **T** to make a part static.
+3. Connect parts with **C**, or use **P** to mate a hole, shaft or flat side on two parts.
+4. Select a part or joint in the 3D view or Scene tree to edit it in the **Inspector**. Double-click a joint to open its details. Drag limit handles directly on a selected joint in the 3D view. The Inspector and handles stay in sync without restarting.
+5. New scenes start with simulation **OFF** and gravity **OFF** so parts stay where you place them. Press **Shift+G** to turn gravity on, **Space** to run, and **Ctrl+S** to save.
+6. Turn the simulation off to edit the resting pose on screen. **Home** resets to the start pose.
+
+## Adjust a joint
+
+![Direct limit editing on the Index PIP joint, with the selected joint's limit knobs and the Limits panel in the Inspector](docs/images/limits.png)
+
+Select a joint in the 3D view or Scene tree, or double-click it to select it and open its details in the **Inspector**. With a transform tool active (**M**, **R** or **S**), drag the limit knobs, arc ends, rail or cone directly in the 3D view. Changes update the Inspector live. Limit drag knobs appear only for the selected joint. Hold **Shift** while dragging to snap (15° or 1 mm by default, or the chosen **Snap size**). Press **Esc** to cancel a drag. In crowded scenes only the selection's joints are drawn. Enable **View > Show > Show all joints** to show them all.
 
 ## Examples and CAD
 
@@ -104,7 +119,7 @@ Everything except the AI assistant works locally on your computer, including sim
 - Requests go to OpenRouter, which passes them to a model provider. Their privacy terms apply. You can restrict requests to providers that do not collect data.
 - The key, chat and custom instructions stay in memory until the app closes and are never saved.
 
-Kept on your computer:
+Kept on your computer.
 
 - Settings and recent file paths are in `~/.config/Interacti/`
 - Recovery copies are in `~/.local/share/interacti/autosave/`
@@ -120,14 +135,14 @@ Kept on your computer:
 
 ## Tests
 
-Create the environment once with `./run.sh`, then install development dependencies and run the suite:
+Create the environment once with `./run.sh`, then install development dependencies and run the suite.
 
 ```sh
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
 ```
 
-Tests open no windows, leave your settings alone and never contact OpenRouter. Focused workflow checks:
+Tests open no windows, leave your settings alone and never contact OpenRouter. Focused workflow checks follow.
 
 ```sh
 .venv/bin/python -m pytest tests/test_gui_workflows.py       # main window
