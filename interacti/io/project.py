@@ -1,4 +1,4 @@
-"""`.interacti` project files: a zip holding project.json and meshes/<asset id>.npz."""
+"""`.interacti` project files: a zip holding project.json, meshes/<asset id>.npz and, for CAD parts, breps/<asset id>.brep."""
 from __future__ import annotations
 
 import io
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import __version__
-from ..model import SHAPE_DEFAULTS, Body, Constraint, Coupling, MeshAsset, PoseControl, Scene, World
+from ..model import MAX_BREP, SHAPE_DEFAULTS, Body, Constraint, Coupling, MeshAsset, PoseControl, Scene, World
 
 FORMAT = "interacti-project"
 FORMAT_VERSION = 1
@@ -77,12 +77,19 @@ def save_project(scene: Scene, path) -> None:
     try:
         scene.validate()
         used = {b.asset for b in scene.bodies.values() if b.shape == "mesh"}
-        assets, entries = [], []
+        assets, entries, breps = [], [], []
         for i, a in enumerate(a for a in scene.assets.values() if a.id in used):
             safe = re.fullmatch(r"[A-Za-z0-9_-]{1,100}", a.id)
-            entry = f"meshes/{a.id if safe else f'asset.{i}'}.npz"
-            assets.append({"id": a.id, "name": a.name, "source": a.source, "file": entry, "hulls": len(a.hulls)})
+            stem = a.id if safe else f"asset.{i}"
+            entry = f"meshes/{stem}.npz"
+            assets.append({"id": a.id, "name": a.name, "source": a.source, "file": entry, "hulls": len(a.hulls),
+                           "trust_hulls": a.trust_hulls})
             entries.append((entry, a))
+            if a.brep:
+                if len(a.brep) > MAX_BREP:
+                    raise ProjectError(f"{path.name} was not saved: the CAD shape of '{a.name}' is too large.")
+                assets[-1]["brep"] = f"breps/{stem}.brep"
+                breps.append((assets[-1]["brep"], a.brep))
         document = {"format": FORMAT, "format_version": FORMAT_VERSION, "app_version": __version__,
                     "scene": scene.to_dict(), "assets": assets}
         text = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=1, default=_plain).encode("utf-8")
@@ -92,6 +99,8 @@ def save_project(scene: Scene, path) -> None:
                 z.writestr("project.json", text)
                 for entry, a in entries:
                     z.writestr(entry, _asset_bytes(a))
+                for entry, data in breps:
+                    z.writestr(entry, data)
 
         atomic_write(path, write)
     except ProjectError:
@@ -171,7 +180,14 @@ def _load(z: zipfile.ZipFile, name: str) -> Scene:
             _typed(a.get(key), str, f"assets: {key}")
         if a["file"] not in names:
             raise ProjectError(f"{name} is damaged: the mesh of '{a['name']}' is missing.")
-        assets[a["id"]] = _load_asset(z.read(a["file"]), a)
+        assets[a["id"]] = asset = _load_asset(z.read(a["file"]), a)
+        brep = _typed(a.get("brep", ""), str, "assets: brep")       # absent in older projects and for plain meshes
+        if brep:
+            if brep not in names:
+                raise ProjectError(f"{name} is damaged: the CAD shape of '{a['name']}' is missing.")
+            if z.getinfo(brep).file_size > MAX_BREP:
+                raise ProjectError(f"{name} unpacks to an unreasonable size and was not opened.")
+            asset.brep = z.read(brep)       # only ever parsed in the helper process
     return Scene.from_dict(scene, assets)
 
 
@@ -185,7 +201,9 @@ def _load_asset(data: bytes, a: dict) -> MeshAsset:
             raise ProjectError(f"{label} is damaged.")
         vertices, faces = _mesh_arrays(n["vertices"], n["faces"], label)
         hulls = [_mesh_arrays(n[f"hull{i}_vertices"], n[f"hull{i}_faces"], label) for i in range(count)]
-    return MeshAsset(id=a["id"], name=a["name"], vertices=vertices, faces=faces, source=a["source"], hulls=hulls)
+    trust = _typed(a.get("trust_hulls", False), bool, "assets: trust_hulls")        # absent in older projects
+    return MeshAsset(id=a["id"], name=a["name"], vertices=vertices, faces=faces, source=a["source"], hulls=hulls,
+                     trust_hulls=trust)
 
 
 def _mesh_arrays(v, f, label):

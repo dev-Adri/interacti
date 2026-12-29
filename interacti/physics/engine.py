@@ -7,6 +7,7 @@ How a constraint graph becomes a MuJoCo model
   body hangs on the native joint and is welded to the original. The twin takes over part of the mass, so totals are
   unchanged, and limits, springs, drives and couplings work the same on tree and loop constraints.
 * A joint coordinate always equals the model's A->B value. If the tree runs B->A only the axes are negated.
+* Collision shapes are convex stand-ins. `mesh_guard` compares the visible triangles after each step and stops what they miss.
 * Springs, dampers and drives are solver rows whose regularisation is rewritten every step to be an implicit
   spring-damper (`_soften`). That is stable for any stiffness/inertia and gives drives a hard force ceiling.
 """
@@ -23,6 +24,7 @@ import numpy as np
 from ..geometry import body_bounds
 from ..mathx import (compose, mat_to_quat, quat_conj, quat_mul, quat_normalize, quat_rotate, quat_to_mat, relative)
 from ..model import Constraint, Scene
+from .mesh_guard import MeshGuard
 from .shapes import MAX_HULL_VERTICES, ShapeCache
 
 log = logging.getLogger(__name__)
@@ -42,6 +44,8 @@ DRAG_TIME = 0.03            # s, time in which the grabbed point closes 63 % of 
 DRAG_ACCELERATION = 300.0   # m/s^2, force ceiling per effective mass
 DRAG_SOFTNESS = 0.05        # of contacts and joint stops while dragging, relative to the usual
 YIELD_MARGIN = 0.25         # share of its strength with which a motor resists being dragged, on top of its static load
+WEAK_NORMAL = 1e-4          # mobility along / across a contact's normal below which it stops parts but does not rub
+BLOCKED_NORMAL = 1e-10      # the same ratio below which it is rounding error: the joints alone carry this direction
 GEOM = {"box": mj.mjtGeom.mjGEOM_BOX, "sphere": mj.mjtGeom.mjGEOM_SPHERE, "ellipsoid": mj.mjtGeom.mjGEOM_ELLIPSOID,
         "cylinder": mj.mjtGeom.mjGEOM_CYLINDER, "capsule": mj.mjtGeom.mjGEOM_CAPSULE, "mesh": mj.mjtGeom.mjGEOM_MESH}
 
@@ -157,6 +161,7 @@ class PhysicsEngine:
     def __init__(self):
         self.warnings: list[str] = []
         self._cache = ShapeCache()
+        self._guard = MeshGuard()
         self._drag = None               # [body id, local point, world target, force cap, speed cap]
         self._pulled = False            # whether the present drag has acted for at least one step
         self._yield: dict = {}          # (constraint id, axis) -> _Yield, only while dragging
@@ -405,6 +410,8 @@ class PhysicsEngine:
                         if k.id in native for a, b in [self._coupling_axes(k, links)]]
 
         # -- parameters and state
+        self._guard = MeshGuard(self._guard)        # a new one, so that a failed load leaves the running model intact
+        self._guard.load(scene, m, self._index)
         self._apply(scene)
         self._start = self._project(self._design)[0]
         d.qpos[:] = self._start
@@ -641,8 +648,10 @@ class PhysicsEngine:
         # A solver switch rather than a rebuild: motion, shapes and individual exclusions are untouched.
         if getattr(scene, "collisions_enabled", True):
             m.opt.disableflags &= ~int(mj.mjtDisableBit.mjDSBL_CONTACT)
+            self._guard.set_enabled(True)
         else:
             m.opt.disableflags |= int(mj.mjtDisableBit.mjDSBL_CONTACT)
+            self._guard.set_enabled(False)
             self._contact_data = np.zeros((0, 2), int), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)
         g = np.array(w.gravity_direction, float)
         n = np.linalg.norm(g)
@@ -825,8 +834,10 @@ class PhysicsEngine:
         for p in self._penalties:
             p[6] = 0.0
         self._drag_force = np.zeros(3)
+        self._guard.reset()
         self._stale = True
         self._refresh()
+        self._guard.prepare(self.d)
         self._solve()
         self._diagnose()
         self._capture()
@@ -856,6 +867,7 @@ class PhysicsEngine:
         """Recompute everything that depends on position and velocity only."""
         if self._stale:
             mj.mj_fwdPosition(self.m, self.d)
+            self._guard.inject(self.d)
             mj.mj_fwdVelocity(self.m, self.d)
             self._stale = False
 
@@ -889,6 +901,7 @@ class PhysicsEngine:
                 if capture:
                     self._capture()
                 goal = self._momentum(advance=True) if len(self._free) else None
+                before = d.qpos.copy() if self._guard.watching else None
                 mj.mj_implicit(m, d)
                 self._stale = True
                 ok = bool(np.isfinite(d.qpos).all() and np.abs(d.qvel).max() < MAX_SPEED)
@@ -896,6 +909,9 @@ class PhysicsEngine:
                     self._refresh()
                     if goal:
                         self._restore_momentum(*goal)
+                    if before is not None and self._guard.advance(d, before, self._rigid_rows):
+                        self._stale = True
+                        self._refresh()
         except (mj.FatalError, FloatingPointError, np.linalg.LinAlgError) as e:
             log.warning("Physics step failed at t = %.4f s: %s", d.time, e)
             ok = False
@@ -909,6 +925,8 @@ class PhysicsEngine:
 
     def _diagnose(self) -> None:
         """Pass on what MuJoCo complained about, once per kind and model."""
+        if self._guard.problem and self._guard.problem not in self.warnings:
+            self.warnings.append(self._guard.problem)
         number = self.d.warning.number
         if number.any():
             for i in np.flatnonzero(number):
@@ -963,8 +981,27 @@ class PhysicsEngine:
         self.d.qpos[:], self.d.time = qpos, max(when, good_time)
         self._contact_data = np.zeros((0, 2), int), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)
         self._reaction_cache = {}
+        self._guard.reset()
         self._stale = True
         self._refresh()
+
+    def _rigid_rows(self) -> np.ndarray:
+        """Jacobian of the welds and couplings, without the springs that `_soften` makes of other equality rows."""
+        d, ne = self.d, self.d.ne
+        rows = np.flatnonzero(self._row_of_eq[d.efc_id[:ne]] < 0) if ne else ()
+        if not len(rows):
+            return np.zeros((0, self.m.nv))
+        return self._rows_of_jacobian(rows)
+
+    def _rows_of_jacobian(self, rows) -> np.ndarray:
+        m, d = self.m, self.d
+        if not mj.mj_isSparse(m):
+            return d.efc_J.reshape(-1, m.nv)[rows]
+        j = np.zeros((len(rows), m.nv))
+        for k, row in enumerate(rows):
+            a = slice(d.efc_J_rowadr[row], d.efc_J_rowadr[row] + d.efc_J_rownnz[row])
+            j[k, d.efc_J_colind[a]] = d.efc_J[a]
+        return j
 
     def _soften(self) -> None:
         """Turn solver rows into implicit spring-dampers and give impacts the wanted rebound.
@@ -1025,6 +1062,46 @@ class PhysicsEngine:
                 aref = np.where(near, -(gap / h + v) / (imp * h), aref)
                 hit &= ~near | ((e > 0) & (v < -gap / h))
             d.efc_aref[r] = np.where(hit, rebound, aref)
+            self._relieve_blocked()
+
+    def _relieve_blocked(self) -> None:
+        """Keep contacts that the joints hardly let open or close from seizing the parts.
+
+        MuJoCo scales the friction rows of a contact by the mobility along its normal. Where joints block that direction,
+        as for the side faces of a pin guided in a slot, the mobility is only rounding error. Friction then becomes
+        practically rigid, acts across the clearance and blows up. Such a contact keeps its normal row, so it is still a
+        stop, but does not rub. If even the normal is blocked, the contact cannot do anything and is left out.
+        """
+        m, d = self.m, self.d
+        r = d.contact.efc_address
+        index = np.flatnonzero(r >= 0)
+        if not len(index):
+            return
+        r = r[index]
+        # Joints only reduce mobility, so that of the free bodies is an upper bound that rules out most contacts cheaply.
+        body = m.geom_bodyid[d.contact.geom[index]]
+        arm = d.contact.pos[index, None] - d.xipos[body]
+        free = 1 / np.maximum(m.body_mass[body], 1e-15) \
+            + np.sum(arm * arm, axis=2) / np.maximum(m.body_inertia[body].min(axis=2), 1e-15)
+        bound = np.where(m.body_weldid[body] > 0, free, 0.0).sum(axis=1)
+        r = r[d.efc_diagA[r] < WEAK_NORMAL * bound]
+        if not len(r):
+            return
+        sparse = mj.mj_isSparse(m)
+        rows = (r[:, None] + np.arange(3)).ravel()      # the normal and both tangents
+        j = self._rows_of_jacobian(rows)
+        y = np.zeros_like(j)
+        mj.mj_solveM(m, d, y, j)
+        mobility = np.sum(j * y, axis=1).reshape(-1, 3)
+        across = mobility[:, 1:].max(axis=1)
+        for row, along, side in zip(r, mobility[:, 0], across):
+            if along < WEAK_NORMAL * side:
+                first, last = row if along < BLOCKED_NORMAL * side else row + 1, row + 3
+                if sparse:
+                    d.efc_J[d.efc_J_rowadr[first]:d.efc_J_rowadr[last] + d.efc_J_rownnz[last]] = 0
+                else:
+                    d.efc_J[first * m.nv:(last + 1) * m.nv] = 0
+                d.efc_aref[first:last + 1] = 0
 
     def _write(self, rows, stiffness, force) -> None:
         self.d.efc_D[rows] = stiffness

@@ -338,3 +338,71 @@ def test_pick_tool_does_not_grab_limit_handles(make):
     a = at(v, h["world"])
     drag(v, a, a + QPoint(30, 20))
     assert edited == []
+
+
+def aligned_slider_scene(a_motion="dynamic", b_motion=None):
+    s = Scene()
+    s.add_body(Body(id="a", position=[0, 0, 0], motion=a_motion))
+    b = None if b_motion is None else "b"
+    if b_motion is not None:
+        s.add_body(Body(id="b", position=[0, 0, 0.2], motion=b_motion))
+    s.connect("slider", "a", b, (0, 0, 0), (1, 0, 0, 0), id="c", limited=True, lower=-0.05, upper=0.05)
+    return s
+
+
+def part_origin(v, role):
+    layer = v.constraint_layer
+    return layer.batch.parts[layer.roles.index(role), 3, :3].copy()
+
+
+@pytest.mark.parametrize("world_b", [False, True])
+def test_slider_dynamic_a_anchors_to_fixed_b(make, world_b):
+    s = aligned_slider_scene("dynamic", None if world_b else "static")
+    v = make(s)
+    v.set_selection([], ["c"])
+    v._refresh_glyphs()
+    fixed_before = {r: part_origin(v, r) for r in ("A", "RAIL", "LOW", "HIGH")}
+    car_before = part_origin(v, "B")
+    handles_before = {h.get("which"): (h["world"].copy(), h["origin"].copy(), h["axis_vec"].copy())
+                      for h in v.constraint_layer.handles if h["kind"] == "slider_end"}
+    v.set_poses({"a": (np.array([0, 0, 0.02]), np.array([1.0, 0, 0, 0]))})
+    v._refresh_glyphs()
+    for role, point in fixed_before.items():
+        assert np.allclose(part_origin(v, role), point, atol=1e-7)
+    assert np.allclose(part_origin(v, "B"), car_before + [0, 0, 0.02], atol=1e-7)
+    for h in v.constraint_layer.handles:
+        if h["kind"] == "slider_end":
+            world, origin, axis = handles_before[h["which"]]
+            assert np.allclose(h["world"], world, atol=1e-7)
+            assert np.allclose(h["origin"], origin, atol=1e-7)
+            assert np.allclose(h["axis_vec"], axis, atol=1e-7)
+    edited = record(v.limits_edited)
+    h = handle(v, "c", "slider_end", 0, "hi")
+    target = h["origin"] + h["axis_vec"] * 0.08
+    drag(v, at(v, h["world"]), at(v, target))
+    assert np.isclose(s.constraints["c"].upper, 0.08, atol=0.004)
+    assert np.isclose(s.constraints["c"].lower, -0.05)
+    assert edited and edited[-1][3] is False
+
+
+def test_slider_static_a_stays_anchored_to_a_when_b_moves(make):
+    s = aligned_slider_scene("static", "dynamic")
+    v = make(s)
+    v.set_selection([], ["c"])
+    v._refresh_glyphs()
+    fixed_before = {r: part_origin(v, r) for r in ("A", "RAIL", "LOW", "HIGH")}
+    v.set_poses({"b": (np.array([0, 0, 0.22]), np.array([1.0, 0, 0, 0]))})
+    v._refresh_glyphs()
+    for role, point in fixed_before.items():
+        assert np.allclose(part_origin(v, role), point, atol=1e-7)
+
+
+def test_slider_both_movable_stays_anchored_to_a(make):
+    s = aligned_slider_scene("dynamic", "dynamic")
+    v = make(s)
+    v.set_selection([], ["c"])
+    v._refresh_glyphs()
+    before = part_origin(v, "RAIL")
+    v.set_poses({"a": (np.array([0, 0, 0.02]), np.array([1.0, 0, 0, 0]))})
+    v._refresh_glyphs()
+    assert np.allclose(part_origin(v, "RAIL"), before + [0, 0, 0.02], atol=1e-7)

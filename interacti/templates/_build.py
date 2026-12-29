@@ -5,7 +5,6 @@ from collections.abc import Callable
 from functools import lru_cache
 
 import numpy as np
-import trimesh
 
 from ..mathx import compose, mat_to_quat, quat_axis_angle, quat_mul, relative
 from ..model import Body, Constraint, MeshAsset, Scene, new_id
@@ -119,6 +118,7 @@ def blend(k, *distances):
 
 @lru_cache(maxsize=8)
 def _directions(level: int):
+    import trimesh
     s = trimesh.creation.icosphere(subdivisions=level)
     return np.array(s.vertices, float), np.array(s.faces, np.int32)
 
@@ -137,6 +137,7 @@ def star_mesh(sdf: Callable, centre, stretch, level: int):
 
 
 def convex(points):
+    import trimesh
     h = trimesh.convex.convex_hull(np.asarray(points, float))
     return np.array(h.vertices, float), np.array(h.faces, np.int32)
 

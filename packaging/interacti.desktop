@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Interacti
+GenericName=Physics Workbench
+Comment=Build or import parts, connect them with joints and simulate multi-body physics experiments
+Exec=interacti %f
+Icon=interacti
+Terminal=false
+Categories=Graphics;Engineering;3DGraphics;
+Keywords=physics;simulation;CAD;MuJoCo;3D;
+MimeType=application/x-interacti;model/step;model/stl;model/gltf-binary;
+StartupNotify=true
+StartupWMClass=interacti

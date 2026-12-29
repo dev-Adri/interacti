@@ -144,10 +144,23 @@ class ConstraintTool(QFrame):
         self.prompt = label("", wrap=True)
         outer.addWidget(self.prompt)
         self.world_button = QPushButton("Attach to the world instead")
-        self.world_button.setToolTip("The first part will be held by a fixed point in space")
+        self.world_button.setProperty("primary", True)
+        self.world_button.setMinimumHeight(34)
         self.world_button.setAutoDefault(False)
         self.world_button.clicked.connect(lambda: self.take(None, None, None))
         outer.addWidget(self.world_button)
+        self.world_hint = label("", muted=True, wrap=True)
+        outer.addWidget(self.world_hint)
+        self.dynamic_warning = label("", wrap=True)
+        outer.addWidget(self.dynamic_warning)
+        self.make_dynamic_button = QPushButton("Make dynamic and create")
+        self.make_dynamic_button.setProperty("primary", True)
+        self.make_dynamic_button.setMinimumHeight(34)
+        self.make_dynamic_button.setAutoDefault(False)
+        self.make_dynamic_button.setAccessibleName("Make dynamic and create")
+        self.make_dynamic_button.setToolTip("Make the first part dynamic and create this joint to the World in one undo step")
+        self.make_dynamic_button.clicked.connect(self._make_dynamic_and_create)
+        outer.addWidget(self.make_dynamic_button)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -392,15 +405,49 @@ class ConstraintTool(QFrame):
         elif step == 1:
             prompt = "Click the first part, right where it should be attached." if link else "Click the first part."
         elif step == 2:
-            prompt = ("Click where on the second part it attaches, or click the ground." if link else
-                      "Click where on the second part the joint goes, or click the ground.")
+            prompt = ("Click where on the second part it attaches, or click the World (no second part needed)." if link else
+                      "Click where on the second part the joint goes, or click the World (no second part needed).")
+        elif self.second is not None and self.second.body is None:
+            name = self._part(self.first)
+            prompt = (f"Click {name} to place the anchor exactly on its surface, or create the joint to the World."
+                      if link else
+                      f"Click {name} to move its anchor point on the surface, or create the joint to the World.")
         else:
             prompt = "Click either part to move its attachment point." if link else "Click either part to move the anchor point."
         self.prompt.setText(prompt)
         self.prompt.setProperty("muted", step == 3)
         self.prompt.style().polish(self.prompt)
         self.hint_changed.emit(prompt)
-        self.world_button.setVisible(not again and step == 2 and self.first is not None and self.first.body is not None)
+        world = not again and step == 2 and self.first is not None and self.first.body is not None
+        self.world_button.setVisible(world)
+        if world:
+            title = TYPES[self.type][0]
+            text = f"{title} to world"
+            self.world_button.setText(text)
+            self.world_button.setAccessibleName(text)
+            name = self._part(self.first)
+            self.world_button.setToolTip(f"No second part needed: attaches {name} to the World in space, not to the ground")
+            if self._has_click():
+                self.world_hint.setText(f"No second part needed — keeps the exact clicked point on {name}.")
+            else:
+                self.world_hint.setText(f"No second part needed — create it now, or click {name}'s surface to place the anchor exactly.")
+        self.world_hint.setVisible(world)
+        static_world = (not again and step in (2, 3) and self.type in ("hinge", "slider")
+                        and self.first is not None and self.first.body is not None
+                        and (self.second is None or self.second.body is None)
+                        and self.session.scene.bodies.get(self.first.body) is not None
+                        and self.session.scene.bodies[self.first.body].motion == "static")
+        if static_world:
+            name = self._part(self.first)
+            if step == 3:
+                self.dynamic_warning.setText(
+                    f"{name} is static, so the joint to the World cannot move. Motion needs a dynamic part — "
+                    "make it dynamic to create a moving joint.")
+            else:
+                self.dynamic_warning.setText(
+                    f"{name} is static. A {self.type} to the World on a static part cannot move; it needs a dynamic part.")
+        self.dynamic_warning.setVisible(static_world)
+        self.make_dynamic_button.setVisible(static_world and step == 3)
         self.scroll.setVisible(not again and step == 3)
         self.align.setVisible(again and self.type in AXIAL)
         self.create_button.setVisible(not again and step == 3)
@@ -425,17 +472,33 @@ class ConstraintTool(QFrame):
             return
         if self.step == 1:
             if body is None:
-                self.prompt.setText("That is the ground. Click a part first; the ground can be the second one.")
+                self.prompt.setText("That is the World. Click a part first; the World can be the second side.")
                 return
             self.first = self.clicked = pick
             self._go(2)
         elif self.step == 2:
             if body == self.first.body:
-                self.prompt.setText(f"{self._part(pick)} is already the first part. Click a different part, or the ground.")
-                return
-            self.second = pick
-            if pick.point is not None and pick.body is not None:
+                if pick.point is None:
+                    self.prompt.setText(f"{self._part(pick)} is already the first part. Click a different part, or the World.")
+                    return
+                self.first.point, self.first.normal = pick.point, pick.normal
                 self.clicked = pick
+                self._go(2)
+                return
+            if body is None:
+                # The button (or a click on the World) makes a one-part joint: body None is the World,
+                # never the ground contact, and any clicked point on the first part stays the anchor.
+                if self.type in LINKS and pick.point is not None:
+                    self.second = Pick(None, pick.point, pick.normal)
+                    self.clicked = pick
+                else:
+                    self.second = Pick(None)
+                    if self.first.point is not None and self.clicked is None:
+                        self.clicked = self.first
+            else:
+                self.second = pick
+                if pick.point is not None:
+                    self.clicked = pick
             self._enter_adjust()
         else:
             for side, current in (("a", self.first), ("b", self.second)):
@@ -651,13 +714,31 @@ class ConstraintTool(QFrame):
         if c.id in self.session.scene.constraints:
             self.created.emit(c.id)
 
+    def _make_dynamic_and_create(self):
+        c = self.build()
+        if c is None or self.type not in ("hinge", "slider"):
+            return
+        if self.first is None or self.first.body is None:
+            return
+        body = self.first.body
+        if self.session.scene.bodies.get(body) is None:
+            return
+        self._close()
+        self.session.stop_to_edit()
+        with self.session.edit(f"Add {c.type}") as scene:
+            scene.bodies[body].motion = "dynamic"
+            scene.constraints[c.id] = c
+        if c.id in self.session.scene.constraints:
+            self.session.select([], [c.id])
+            self.created.emit(c.id)
+
     # -- existing constraints ---------------------------------------------------------------
     def _apply_reanchor(self, pick: Pick):
         cid, align = self.reanchor, self.align.isChecked() and self.type in AXIAL and pick.normal is not None
         scene = self.session.scene
         c = scene.constraints[cid]
         if pick.body not in (c.body_a, c.body_b):
-            names = [scene.bodies[i].name if i else "the ground" for i in (c.body_a, c.body_b)]
+            names = [scene.bodies[i].name if i else "the World" for i in (c.body_a, c.body_b)]
             self.prompt.setText(f"This joint connects {names[0]} and {names[1]}. Click one of those.")
             return
         with self.session.edit(f"Move anchor of {c.name}") as s:

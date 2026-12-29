@@ -259,6 +259,17 @@ def draw_body_labels(kit, vp, taken):
             kit.pill(px[i, 0] - wide / 2, px[i, 1], [(b.names[i], kit.theme.text, False)], taken=taken, force=False)
 
 
+def draw_inspection_label(kit, vp, taken):
+    """The clearance beside the middle of its line."""
+    layer, cam = vp.inspection_layer, vp.camera
+    if layer.points is None or not layer.text:
+        return
+    xy, w = cam.project(layer.points.mean(axis=0))
+    if w > 0:
+        kit.pill(xy[0] + 12, xy[1] - 16, [(layer.text, kit.theme.text, True)], accent=layer.color,
+                 bounds=(cam.width, cam.height), taken=taken)
+
+
 def draw_limit_handles(kit, vp):
     """Knobs and hover rings for direct editing of selected joint limits."""
     if not (vp.flags["constraints"] and vp.flags["limits"]):

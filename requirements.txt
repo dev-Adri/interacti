@@ -8,4 +8,5 @@ PyOpenGL==4.0.0
 networkx==3.7
 fast-simplification==0.2.0
 coacd==1.0.14
+python-fcl==0.7.0.11
 pillow==13.0.0

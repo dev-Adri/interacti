@@ -69,6 +69,23 @@ def test_lossless_round_trip(scene, tmp_path):
     assert load_project(p).to_dict() == Scene().to_dict()
 
 
+def test_trusted_hulls_are_stored_and_off_in_older_projects(scene, tmp_path):
+    p, old = tmp_path / "new.interacti", tmp_path / "old.interacti"
+    scene.assets["mesh_1"].trust_hulls = True
+    save_project(scene, p)
+    assert {k: a.trust_hulls for k, a in load_project(p).assets.items()} == {"mesh_1": True, "../odd id": False}
+    with zipfile.ZipFile(p) as z, zipfile.ZipFile(old, "w") as out:
+        for n in z.namelist():
+            data = z.read(n)
+            if n == "project.json":
+                d = json.loads(data)
+                for a in d["assets"]:
+                    del a["trust_hulls"]
+                data = json.dumps(d)
+            out.writestr(n, data)
+    assert not any(a.trust_hulls for a in load_project(old).assets.values())
+
+
 def test_numpy_values_are_stored(tmp_path):
     s = Scene()
     s.add_body(Body(position=np.array([1.0, 2, 3]), mass=np.float32(0.5)))

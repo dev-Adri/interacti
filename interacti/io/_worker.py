@@ -4,8 +4,10 @@ Neither library can be interrupted, OpenCASCADE holds the GIL while it works (wh
 UI even from a worker thread) and both may crash outright on malformed input. Running them here makes
 imports cancellable, time-limited and crash-proof. Run by path; must not import the interacti package.
 
-    _worker.py cad <file> <kind> <out dir>        -> meta.json + <n>.npz (v, f) in millimetres
-    _worker.py hulls <dir> <seconds>              -> for every <n>.npz (v, f) a hulls_<n>.npz (v0, f0, v1, ...)
+    _worker.py cad <file> <kind> <out dir>        -> meta.json + <n>.npz (v, f) + <n>.brep in millimetres
+    _worker.py hulls <dir> <seconds>              -> for every <n>.npz (v, f) a hulls_<n>.npz (v0, f0, ..., filled)
+    _worker.py bake <dir>                         -> exact CAD shapes in part coordinates, see _brep.bake
+    _worker.py inspect <dir>                      -> exact distance and overlap, see _brep.inspect
 
 Protocol on stdout: "P <fraction> <text>" for progress, "E <text>" for a readable error.
 """
@@ -41,7 +43,7 @@ def _srgb(c):
 
 class Cad:
     def __init__(self):
-        self.meshes, self.parts, self.warnings = [], [], []
+        self.meshes, self.shapes, self.parts, self.warnings = [], [], [], []
         self.cache = {}
 
     # reading ----------------------------------------------------------------
@@ -184,6 +186,7 @@ class Cad:
             mesh, face_color = self.tessellate(piece)
             if mesh is not None:
                 self.meshes.append(mesh)
+                self.shapes.append(piece)
                 result.append((len(self.meshes) - 1, color or face_color))
         return result
 
@@ -261,6 +264,7 @@ def _triangle(t):
 
 
 def run_cad(path, kind, out):
+    _brep = _load_brep()
     cad = Cad()
     say("P", 0.05, "Reading CAD file")
     cad.read(path, kind)
@@ -268,54 +272,89 @@ def run_cad(path, kind, out):
         raise Readable("The CAD file contains no solids or surfaces.")
     for i, (v, f) in enumerate(cad.meshes):
         np.savez(os.path.join(out, f"{i}.npz"), v=v, f=f)
+        target = os.path.join(out, f"{i}.brep")
+        try:
+            _brep.write(cad.shapes[i], target)
+        except Exception:       # the mesh is still usable; the importer reports the missing shape
+            if os.path.exists(target):
+                os.unlink(target)
     with open(os.path.join(out, "meta.json"), "w") as fh:
         json.dump({"parts": cad.parts, "count": len(cad.meshes), "warnings": sorted(set(cad.warnings))}, fh)
 
 
+def _load_brep():
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    import _brep
+    return _brep
+
+
+def run_bake(folder):
+    _load_brep().bake(folder, say)
+
+
+def run_inspect(folder):
+    try:
+        _load_brep().inspect(folder)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise Readable(str(e)[:300] or type(e).__name__) from e
+
+
 # -- Convex decomposition ------------------------------------------------------------------------
-MAX_HULLS = 24
+MAX_HULLS = 24              # for the approximate fallback
+FIT_SECONDS = 45.0          # per mesh, before falling back
 
 
 def run_hulls(folder, seconds):
-    import coacd
-    from scipy.spatial import ConvexHull
-    coacd.set_log_level("off")
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    import _fit
     start = time.monotonic()
     todo = sorted(int(n[:-4]) for n in os.listdir(folder) if re.fullmatch(r"\d+\.npz", n))
     for done, i in enumerate(todo):
-        if time.monotonic() - start > float(seconds):
+        left = float(seconds) - (time.monotonic() - start)
+        if left < 0:
             break
-        say("P", done / len(todo), "Computing collision shapes")
+        best = 0.0
+
+        def tick(x):
+            nonlocal best
+            best = max(best, x)
+            say("P", (done + 0.95 * best) / len(todo), "Fitting collision shapes")
+        tick(0.0)
         with np.load(os.path.join(folder, f"{i}.npz"), allow_pickle=False) as z:
             v, f = z["v"], z["f"]
         center, size = (v.min(0) + v.max(0)) / 2, float(np.ptp(v, axis=0).max())
         v = (v - center) / size
-        try:
-            hull = ConvexHull(v)
-        except Exception:  # flat
+        if _fit.hull_of(v) is None:     # flat
             continue
-        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-        volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6)
-        if volume > 0.985 * hull.volume:
-            pieces = [_outward(v[hull.vertices])]
-        else:
-            if len(f) > 20000:
-                import fast_simplification
-                v, f = fast_simplification.simplify(v.astype(np.float32), f.astype(np.int64), target_count=20000)[:2]
-            raw = coacd.run_coacd(coacd.Mesh(v, f), threshold=0.05, max_convex_hull=MAX_HULLS, max_ch_vertex=64,
-                                  resolution=1500, mcts_iterations=100, mcts_nodes=15)
-            pieces = []
-            for hv, _ in raw:
-                try:
-                    pieces.append(_outward(np.asarray(hv, float)))
-                except Exception:  # degenerate sliver
-                    pass
-        data = {}
-        for k, (hv, hf) in enumerate(pieces[:MAX_HULLS]):
+        if len(f) > 20000:
+            import fast_simplification
+            v, f = fast_simplification.simplify(v.astype(np.float32), f.astype(np.int64), target_count=20000)[:2]
+            v = v.astype(float)
+        pieces, solid = _fit.fit(v, f, min(left, FIT_SECONDS), tick)
+        filled = False
+        if not pieces:
+            pieces = _approximate(v, f)
+            filled = bool(pieces) and _fit.fills_gaps(solid, pieces)
+        data = {"filled": np.array(filled)}
+        for k, points in enumerate(pieces):
+            hv, hf = _outward(points)
             data[f"v{k}"], data[f"f{k}"] = hv * size + center, hf
         temporary = os.path.join(folder, "partial.npz")
         np.savez(temporary, **data)
         os.replace(temporary, os.path.join(folder, f"hulls_{i}.npz"))
+
+
+def _approximate(v, f):
+    """CoACD, for organic shapes that would need too many exact pieces. May close small holes."""
+    import _fit
+    import coacd
+    coacd.set_log_level("off")
+    raw = coacd.run_coacd(coacd.Mesh(v, f), threshold=0.05, max_convex_hull=MAX_HULLS, max_ch_vertex=64,
+                          resolution=1500, mcts_iterations=100, mcts_nodes=15)
+    pieces = [np.asarray(points, float) for points, _ in raw]
+    return [p for p in pieces if _fit.hull_of(p) is not None][:MAX_HULLS]
 
 
 def _outward(points):
@@ -338,7 +377,7 @@ def main():
     null = os.open(os.devnull, os.O_WRONLY)
     os.dup2(null, 1)
     try:
-        {"cad": run_cad, "hulls": run_hulls}[sys.argv[1]](*sys.argv[2:])
+        {"cad": run_cad, "hulls": run_hulls, "bake": run_bake, "inspect": run_inspect}[sys.argv[1]](*sys.argv[2:])
     except Readable as e:
         say("E", e)
         code = 3

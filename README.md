@@ -12,6 +12,7 @@ Build or import parts, connect them with joints, press <strong>Space</strong> to
   <a href="#new-user-workflow">Workflow</a> ·
   <a href="#examples-and-cad">Examples</a> ·
   <a href="docs/guide.md">User guide</a> ·
+  <a href="#appimage-linux-x86_64">AppImage</a> ·
   <a href="#documentation">Docs</a>
 </p>
 
@@ -25,6 +26,8 @@ Interacti is built with Python, Qt and OpenGL, and simulated by [MuJoCo](https:/
 
 - Add simple shapes, insert an articulated hand, or import CAD and mesh files.
 - Connect parts with hinges, sliders, ball and universal joints, fixed joints, springs, rods and ropes. Add limits, damping and drives where supported.
+- Simulate contacts with MuJoCo, plus an automatic FCL check that helps keep visible meshes from passing through each other while **Simulation** and **Collisions** are on. See [how it works and its limits](docs/guide.md#simulation).
+- Measure the gap between two parts with the optional **Inspect clearance** tool (**I**), including a one-time exact check for CAD parts.
 - Edit scenes visually, use pose sliders and presets, and plot live motion traces.
 - Open editable examples, including the Mechanism playground and the passive finger exoskeleton.
 - Work offline except when you explicitly allow the optional AI assistant to send a request.
@@ -39,12 +42,12 @@ You need Linux with a graphical desktop and OpenGL 3.3, plus [`uv`](https://docs
 
 The first run creates a private `.venv` and downloads the libraries. Later runs start directly and work offline.
 
-Open a project, import a part or start from a preset.
+Interacti starts with an empty scene and the **Start building** welcome panel. From there you can add a part, import CAD, open an example, or click a recent project. It also supports opening a project, importing a part or starting from a preset directly from the command line.
 
 ```sh
 ./run.sh project.interacti        # open a project
 ./run.sh part.step                # import a CAD or mesh file
-./run.sh --empty                  # start with an empty scene
+./run.sh --empty                  # start with an empty scene (the default)
 ./run.sh --example playground     # open an example
 ./run.sh --example exoskeleton    # open the finger exoskeleton example
 ./run.sh --mode simple --theme light
@@ -59,7 +62,7 @@ LIBGL_ALWAYS_SOFTWARE=1 ./run.sh
 
 ## New user workflow
 
-1. Start Interacti and open the *Mechanism playground* example, or press **Ctrl+N** for a new scene.
+1. Start Interacti to see the **Start building** welcome panel on a new empty scene. Pick **Open an example** to try the *Mechanism playground*, choose a recent project, or press **Ctrl+N** for a new scene.
 2. Add parts with **A**. Move and rotate them with **M** and **R**, and press **T** to make a part static.
 3. Connect parts with **C**, or use **P** to mate a hole, shaft or flat side on two parts.
 4. Select a part or joint in the 3D view or Scene tree to edit it in the **Inspector**. Double-click a joint to open its details. Drag limit handles directly on a selected joint in the 3D view. The Inspector and handles stay in sync without restarting.
@@ -128,10 +131,47 @@ Kept on your computer.
 
 - Parts are rigid. There is no bending, stress analysis, fluid or heat simulation.
 - Joined parts do not collide with each other by default. Joint limits stop motion, not shapes.
+- The automatic mesh check reduces pass-through but does not guarantee against it. Parts that overlap at the start and very fast or thin parts can still pass through, small overlaps are tolerated, and dense meshes can slow the simulation.
 - Couplings involving a ball joint, spring or rod are less exact and take time to settle.
 - Very stiff springs, very light parts or large mass differences may need a smaller time step (Engineering mode, World panel).
 - Heavy scenes can run slower than real time. Imports with more than 300 parts trigger a warning.
 - The hand uses average proportions, and the exoskeleton's values are illustrative. Neither is a medical model.
+
+## AppImage (Linux x86_64)
+
+Build a self-contained AppImage without sudo and without touching the source checkout.
+
+```sh
+./build-appimage.sh                 # writes dist/Interacti-0.2.0-x86_64.AppImage + .sha256
+./build-appimage.sh --help          # options, build requirements, overrides
+./build-appimage.sh --version 0.2.0 --no-smoke
+```
+
+The builder needs `uv`, `mksquashfs` (from `squashfs-tools`), `curl`, `sha256sum`, `timeout`, `ldd` and `realpath`. Network access is used only to fetch the pinned official [AppImage type2-runtime](https://github.com/AppImage/type2-runtime) (verified against a hard-coded SHA-256 from its official GitHub release), an existing uv-managed portable CPython 3.12 if missing, and wheels through `uv`. Dependencies are installed from `requirements.txt` into a clean staging environment, then bundled with the portable CPython, application sources, examples, docs, desktop entry/icon and third-party licence metadata. Build caches are removed and reproducible hash-based bytecode is precompiled for the application, CPython standard library and the selected startup/physics dependencies (`trimesh`, `networkx`, `numpy`, `scipy`, `mujoco` and `OpenGL`); unrelated bundled packages such as Qt and OCP/VTK stay uncompiled, and all `.py` sources remain in place.
+
+Run without FUSE (extracts to a temporary directory first).
+
+```sh
+./dist/Interacti-0.2.0-x86_64.AppImage --appimage-extract-and-run --help
+./dist/Interacti-0.2.0-x86_64.AppImage --appimage-extract-and-run part.step
+(cd dist && sha256sum -c Interacti-0.2.0-x86_64.AppImage.sha256)
+```
+
+### Optional desktop entry (per user, no sudo)
+
+Register the current AppImage for the current user and install its embedded logo:
+
+```sh
+./dist/Interacti-0.2.0-x86_64.AppImage --install-desktop
+# Also works without FUSE:
+./dist/Interacti-0.2.0-x86_64.AppImage --appimage-extract-and-run --install-desktop
+```
+
+This writes `${XDG_DATA_HOME:-~/.local/share}/applications/interacti.desktop` (with the AppImage path safely quoted, including spaces and special characters) and `${XDG_DATA_HOME:-~/.local/share}/icons/hicolor/512x512/apps/interacti.png`. It never uses root or sudo, and it refuses to overwrite unrelated or customized desktop entries or a different existing icon. Re-running it from the same location is idempotent; moving the AppImage and re-running updates the managed entry. Anything else must be removed or edited manually.
+
+The build runs repeatable headless smoke checks from a temporary directory outside the repository. The checks cover `--help`, a screenshot of the playground example, and a STEP import using the bundled CAD `_worker.py` via `sys.executable -I`. Use `--no-smoke` to skip them.
+
+**Limitations.** Linux x86_64 only. It needs the host's graphics driver, OpenGL 3.3, and X11/Wayland/glibc libraries (system graphics libraries are not bundled). FUSE is optional, not required when using `--appimage-extract-and-run`. The image is not code-signed and has no auto-updater. The optional OpenRouter AI assistant still needs network access and the user's own key. The repo `.venv`, tests, development dependencies, caches and secrets are intentionally excluded. Desktop-entry/file-manager icons depend on the desktop environment: icon caches or menus may need a logout/login, `update-desktop-database`, or an icon-cache refresh to show the logo or new entry, and some file managers ignore per-user icon themes or cache icons indefinitely. The desktop entry launches the AppImage directly, so regular FUSE support is needed for that launcher (otherwise invoke the AppImage with `--appimage-extract-and-run`). Moving or deleting the AppImage breaks the registered launcher until `--install-desktop` is run again.
 
 ## Tests
 

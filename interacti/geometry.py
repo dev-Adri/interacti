@@ -4,13 +4,13 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
-import trimesh
 
 from .model import Body, Scene
 
 
 @lru_cache(maxsize=256)
 def _primitive(shape: str, items: tuple):
+    import trimesh
     s = dict(items)
     if shape == "box":
         m = trimesh.creation.box(extents=(s["x"], s["y"], s["z"]))

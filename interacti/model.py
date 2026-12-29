@@ -34,6 +34,8 @@ SHAPE_DEFAULTS = {
 # distance   inextensible link.                  value = length; lower..upper enforced (rod if equal, rope if lower=0)
 CONSTRAINT_TYPES = ("fixed", "hinge", "slider", "ball", "universal", "spring", "distance")
 
+MAX_BREP = 64 * 1024 ** 2       # bytes of exact CAD geometry kept per part
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
@@ -55,6 +57,8 @@ class MeshAsset:
     faces: np.ndarray               # (M,3) int32, counter-clockwise outward
     source: str = ""                # original file name, for information only
     hulls: list = field(default_factory=list)  # convex pieces [(vertices, faces)]; empty = one convex hull
+    brep: bytes = b""               # exact CAD shape (OpenCASCADE BREP), local coordinates in mm; empty for plain meshes
+    trust_hulls: bool = False       # `hulls` were authored for this mesh: only other meshes need triangle checks against it
 
 
 @dataclass

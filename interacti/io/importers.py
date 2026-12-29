@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..model import Body, MeshAsset, Scene, new_id
+from ..model import MAX_BREP, Body, MeshAsset, Scene, new_id
 from . import _formats, _meshops as ops
 from ._formats import ImportError_, RawFile, RawPart
 
@@ -37,6 +37,8 @@ MIN_MASS = 0.001            # kg
 MAX_TRIANGLES = 200_000     # per body
 MAX_PIECES = 64             # disconnected pieces of one mesh that become separate bodies
 CAD_TIMEOUT = 600.0         # s
+BAKE_TIMEOUT = 120.0        # s, for keeping the exact CAD shapes
+MAX_BREPS = 512 * 1024 ** 2 # bytes of exact CAD shapes per file
 HULL_BUDGET = 120.0         # s, no new part is started after this
 HULL_TIMEOUT = 180.0        # s, hard limit
 
@@ -130,6 +132,7 @@ class _Piece:
     faces: np.ndarray
     color: list | None
     share: tuple | None = None      # equal keys = same shape up to translation
+    solids: list = field(default_factory=list)      # [(key into RawFile.breps, matrix to world metres)]
 
 
 def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult:
@@ -155,6 +158,7 @@ def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult
     assets: dict[tuple, tuple] = {}
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     open_parts, flat_parts = [], []
+    exact: dict[str, list] = {}         # asset id -> CAD shapes and their matrices to local millimetres
     for n, p in enumerate(pieces):
         if n % 16 == 0:
             tick("Creating bodies", 0.6 + 0.1 * n / len(pieces))
@@ -164,10 +168,10 @@ def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult
             asset, volume, offset = assets[p.share]
             centroid = v[0] - offset
         else:
-            volume, centroid, exact = ops.volume_properties(v, f)
+            volume, centroid, closed = ops.volume_properties(v, f)
             if volume <= 0:
                 flat_parts.append(p.name)
-            elif not exact:
+            elif not closed:
                 open_parts.append(p.name)
             local = v - centroid
             faces = f.astype(np.int32)
@@ -175,6 +179,8 @@ def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult
             faces.setflags(write=False)
             asset = MeshAsset(id=new_id("mesh"), name=p.name, vertices=local, faces=faces, source=path.name)
             scene.assets[asset.id] = asset
+            if p.solids:
+                exact[asset.id] = [(k, _local_mm(m, centroid)) for k, m in p.solids]
             if p.share is not None:
                 assets[p.share] = asset, volume, v[0] - centroid
         body = Body(name=p.name, shape="mesh", size={}, asset=asset.id, position=centroid.tolist(),
@@ -182,6 +188,9 @@ def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult
         if p.color is not None:
             body.color = [float(c) for c in p.color]
         scene.add_body(body)
+
+    if exact:
+        _keep_breps(scene.assets, exact, raw.breps, warnings, lambda t, x: tick(t, 0.7))
 
     if open_parts:
         warnings.append(f"{_listing(open_parts)}: the surface is not closed, so the mass was estimated from "
@@ -194,13 +203,17 @@ def _build(path, raw: RawFile, unit, up, split, decompose, tick) -> ImportResult
 
     if decompose:
         items = list(scene.assets.values())
-        hulls = _hulls([(a.vertices, a.faces) for a in items], lambda t, x: tick(t, 0.7 + 0.3 * x))
+        filled: set[int] = set()
+        hulls = _hulls([(a.vertices, a.faces) for a in items], lambda t, x: tick(t, 0.7 + 0.3 * x), filled)
         failed = [a.name for a, h in zip(items, hulls) if not h and a.name not in flat_parts]
         for a, h in zip(items, hulls):
             a.hulls = h                 # not shared with anyone yet
         if failed:
             warnings.append(f"{_listing(failed)}: no detailed collision shape could be computed; "
-                            "the convex hull is used instead.")
+                            "the convex hull is used instead, which closes holes and hollows. "
+                            "Use Fit concave shape in the Inspector to try again.")
+        if filled:
+            warnings.append(_filled_warning([items[i].name for i in sorted(filled)]))
     scene.validate()
     tick("Done", 1.0)
     return ImportResult(scene, warnings, np.array([lo, hi]))
@@ -230,7 +243,9 @@ def _pieces(raw: RawFile, to_world, split, warnings, tick) -> list[_Piece]:
             if np.abs(v).max() > 1e6:
                 raise ImportError_("The model is implausibly large or far from the origin. Check the import unit.")
             name = part.name if len(shells) == 1 else f"{part.name} {k + 1}".strip() if part.name else ""
-            out.append(_Piece(name, v, f[:, ::-1] if mirrored else f, part.color, (part.mesh, k, *shape_key)))
+            # a mesh that was split no longer matches its CAD shape
+            solids = [(part.mesh, m)] if raw.exact and len(shells) == 1 else []
+            out.append(_Piece(name, v, f[:, ::-1] if mirrored else f, part.color, (part.mesh, k, *shape_key), solids))
     if reduced:
         warnings.append(f"{reduced} detailed mesh(es) were simplified to about {MAX_TRIANGLES:,} triangles.")
     if kept_whole:
@@ -278,7 +293,7 @@ def _merge(pieces) -> _Piece:
     if len(f) > MAX_TRIANGLES * 1.5:
         v, f = ops.simplify(v, f, MAX_TRIANGLES)
         v, f = ops.compact(v, f)
-    return _Piece("", v, f, color)
+    return _Piece("", v, f, color, solids=[s for p in pieces for s in p.solids])
 
 
 def _unique_names(pieces, stem):
@@ -378,17 +393,63 @@ def _read_cad(path: Path, kind: str, tick) -> RawFile:
             raise ImportError_(f"{path.name} could not be imported: {e}. The file may be damaged; "
                                "try exporting it again, or export a mesh format such as STL.") from e
         meta = json.loads(Path(folder, "meta.json").read_text())
-        meshes = {}
+        meshes, breps, room = {}, {}, MAX_BREPS
         for i in range(meta["count"]):
             with np.load(Path(folder, f"{i}.npz"), allow_pickle=False) as z:
                 meshes[i] = z["v"], z["f"]
+            brep = Path(folder, f"{i}.brep")
+            size = brep.stat().st_size if brep.exists() else 0
+            if 0 < size <= min(MAX_BREP, room):
+                breps[i] = brep.read_bytes()
+                room -= size
     parts = [RawPart(p["name"], p["mesh"], np.array(p["matrix"]), p["color"]) for p in meta["parts"]]
     # OpenCASCADE converts the declared unit to millimetres; BREP files have none and are mm by convention
-    return RawFile(parts, meshes, unit=None if kind == "brep" else 1e-3, warnings=meta["warnings"])
+    return RawFile(parts, meshes, unit=None if kind == "brep" else 1e-3, warnings=meta["warnings"],
+                   exact=True, breps=breps)
 
 
-def _hulls(meshes, tick) -> list[list]:
-    """Convex pieces for each (vertices, faces); an empty list where that failed or time ran out."""
+def _local_mm(m, centroid):
+    local = m[:3].copy()
+    local[:, 3] -= centroid
+    return (local * 1e3).tolist()
+
+
+def _keep_breps(assets, exact, breps, warnings, tick):
+    """Give each CAD asset its exact shape in local millimetres. Parts where that fails keep only their mesh."""
+    # a merged body needs all of its shapes: a partial one would measure wrong distances
+    jobs = [i for i, solids in exact.items() if all(k in breps for k, _ in solids)]
+    if jobs:
+        with tempfile.TemporaryDirectory(prefix="interacti-") as folder:
+            for k in {k for i in jobs for k, _ in exact[i]}:
+                Path(folder, f"{k}.brep").write_bytes(breps[k])
+            Path(folder, "jobs.json").write_text(json.dumps([exact[i] for i in jobs]))
+            try:
+                _run_worker(["bake", folder], tick, BAKE_TIMEOUT)
+            except (_WorkerFailed, ImportError_):
+                pass            # whatever was finished before is still good
+            room = MAX_BREPS
+            for n, i in enumerate(jobs):
+                baked = Path(folder, f"baked_{n}.brep")
+                size = baked.stat().st_size if baked.exists() else 0
+                if 0 < size <= min(MAX_BREP, room):
+                    assets[i].brep = baked.read_bytes()     # not shared with anyone yet
+                    room -= size
+    lost = [assets[i].name for i in exact if not assets[i].brep]
+    if lost:
+        warnings.append(f"{_listing(lost)}: the exact CAD shape could not be kept, so only the mesh is available "
+                        "for measuring.")
+
+
+def _filled_warning(names) -> str:
+    return (f"{_listing(names)}: too detailed to follow exactly, so the collision shape is approximate and some holes "
+            "or hollows are closed.")
+
+
+def _hulls(meshes, tick, filled: set) -> list[list]:
+    """Convex pieces for each (vertices, faces); an empty list where that failed or time ran out.
+
+    The indices of meshes whose pieces close a hole or hollow are added to ``filled``.
+    """
     results = [[] for _ in meshes]
     with tempfile.TemporaryDirectory(prefix="interacti-") as folder:
         for i, (v, f) in enumerate(meshes):
@@ -406,7 +467,9 @@ def _hulls(meshes, tick) -> list[list]:
                 done = Path(folder, f"hulls_{i}.npz")
                 if done.exists():
                     with np.load(done, allow_pickle=False) as z:
-                        results[i] = [(z[f"v{k}"], z[f"f{k}"]) for k in range(len(z.files) // 2)]
+                        results[i] = [(z[f"v{k}"], z[f"f{k}"]) for k in range(sum(n[0] == "v" for n in z.files))]
+                        if z["filled"]:
+                            filled.add(i)
                     done.unlink()
                     Path(folder, f"{i}.npz").unlink()
             todo = sorted((p for p in Path(folder).glob("[0-9]*.npz")), key=lambda p: int(p.stem))
@@ -417,14 +480,17 @@ def _hulls(meshes, tick) -> list[list]:
                 return results
 
 
-def decompose_asset(asset: MeshAsset, progress=None) -> MeshAsset:
-    """A copy of the asset (with a new id) whose `hulls` approximate it by at most 24 convex pieces.
+def decompose_asset(asset: MeshAsset, progress=None, warnings: list[str] | None = None) -> MeshAsset:
+    """A copy of the asset (with a new id) whose `hulls` are convex pieces that leave holes, slots and hollows open.
 
-    A convex mesh gets exactly one. Takes seconds for complex shapes: call it from a worker thread.
+    A convex mesh gets exactly one. Always starts from the mesh, not from earlier hulls. If the mesh is too complex the
+    pieces are approximate; a message is added to `warnings` when that closes a hole or hollow.
+    Takes seconds for complex shapes: call it from a worker thread.
     """
     tick = _ticker(progress)
     try:
-        hulls = _hulls([(asset.vertices, asset.faces)], tick)[0]
+        filled: set[int] = set()
+        hulls = _hulls([(asset.vertices, asset.faces)], tick, filled)[0]
         tick("Done", 1.0)
     except _Cancelled as e:
         raise e.__cause__
@@ -432,5 +498,7 @@ def decompose_asset(asset: MeshAsset, progress=None) -> MeshAsset:
         raise ImportError_(f"{asset.name}: the collision shape could not be computed ({e}).") from e
     if not hulls:
         raise ImportError_(f"{asset.name}: no convex pieces could be computed. The mesh may be flat or too complex.")
+    if filled and warnings is not None:
+        warnings.append(_filled_warning([asset.name]))
     return MeshAsset(id=new_id("mesh"), name=asset.name, vertices=asset.vertices, faces=asset.faces,
-                     source=asset.source, hulls=hulls)
+                     source=asset.source, hulls=hulls, brep=asset.brep)

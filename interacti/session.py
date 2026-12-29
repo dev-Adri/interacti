@@ -22,6 +22,7 @@ class Session(QObject):
     selection_changed = Signal()
     state_changed = Signal()            # simulation on / paused / off / reset / speed / move mode
     frame = Signal()                    # poses changed (simulation tick, reset or edit)
+    transform_changed = Signal()        # live interactive transform update (no engine reload or scene rebuild)
     history_changed = Signal()          # undo stack or dirty flag
     limits_changed = Signal(str)        # one joint's limits changed quickly (no scene rebuild)
     message = Signal(str, str)          # level "info" | "warning" | "error", text
@@ -440,8 +441,16 @@ class Session(QObject):
         elapsed, self._last = min(now - self._last, 0.05), now
         self.advance(elapsed * self.speed)
 
+    def poses(self):
+        """Current poses: the engine while simulating, the scene while editing."""
+        if self.simulating:
+            return self.engine.poses()
+        return {i: self.scene.body_frame(i) for i in self.scene.bodies}
+
     def pose(self, body_id):
         """Current (simulated) pose."""
+        if not self.simulating:
+            return self.scene.body_frame(body_id)
         return self.engine.poses().get(body_id) or self.scene.body_frame(body_id)
 
     def constraint_world_frame(self, cid: str, side="a"):
@@ -460,14 +469,17 @@ class Session(QObject):
             self._transform = self.scene.snapshot()
         return self._transform is not None
 
+    @property
+    def transforming(self) -> bool:
+        return self._transform is not None
+
     def update_transform(self, kind: str, translation=(0, 0, 0), rotation=(1, 0, 0, 0), scale=(1, 1, 1), pivot=(0, 0, 0)):
         """Apply a TOTAL delta relative to begin_transform()."""
         if self._transform is None:
             return
         self.scene = self._transform.snapshot()
         self._apply_transform(kind, translation, rotation, scale, pivot)
-        self.scene_changed.emit()
-        self.engine.load(self.scene)
+        self.transform_changed.emit()
         self.frame.emit()
 
     def end_transform(self, commit=True) -> None:

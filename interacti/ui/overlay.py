@@ -1,7 +1,7 @@
 """Things that float over the 3D view: toasts, the "paused" banner and the view buttons."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QToolButton, QVBoxLayout, QWidget
 
 from . import icons
@@ -175,15 +175,31 @@ class Workspace(QWidget):
         self.view_bar.adjustSize()
         self.view_bar.move(w - self.view_bar.width() - MARGIN, h - self.view_bar.height() - MARGIN)
         for card in self.cards:
-            card.setGeometry(MARGIN, MARGIN, min(card.maximumWidth(), w - 2 * MARGIN),
-                             min(card.sizeHint().height(), h - 2 * MARGIN))
-        left = max([c.geometry().right() for c in self.cards if c.isVisible()], default=0)
+            cw, ch = min(card.maximumWidth(), w - 2 * MARGIN), min(card.sizeHint().height(), h - 2 * MARGIN)
+            spot = getattr(card, "spot", None) or QPoint(MARGIN, MARGIN)        # dragged there by the user
+            card.setGeometry(max(MARGIN, min(spot.x(), w - cw - MARGIN)), max(MARGIN, min(spot.y(), h - ch - MARGIN)), cw, ch)
         self.pill.adjustSize()
+        pw = self.pill.width()
         right = w - CUBE            # the orientation cube owns the top right corner
-        self.pill.move(max(left + MARGIN, min((w - self.pill.width()) // 2, right - self.pill.width())), MARGIN)
+        x = max(MARGIN, min((w - pw) // 2, right - pw))
+        for c in self.cards:
+            r = c.geometry()
+            if c.isVisible() and r.intersects(QRect(x - MARGIN, MARGIN, pw + 2 * MARGIN, self.pill.height())):
+                before, after = r.left() - MARGIN - pw, r.right() + MARGIN
+                x = before if after + pw > right and before >= MARGIN else after
+        self.pill.move(x, MARGIN)
         if self.centre:
+            avail_w, avail_h = max(120, w - 2 * MARGIN), max(120, h - 2 * MARGIN)
+            self.centre.setMaximumWidth(avail_w)
             self.centre.adjustSize()
-            self.centre.move((w - self.centre.width()) // 2, max(MARGIN, (h - self.centre.height()) // 2))
+            cw = min(self.centre.width(), avail_w)
+            ch = min(self.centre.height(), avail_h)
+            self.centre.resize(cw, ch)
+            self.centre.adjustSize()
+            cw = min(self.centre.width(), avail_w)
+            ch = min(self.centre.height(), avail_h)
+            self.centre.resize(cw, ch)
+            self.centre.move(max(MARGIN, (w - cw) // 2), max(MARGIN, (h - ch) // 2))
         tw = min(460, w - 2 * MARGIN)
         x = (w - tw) // 2
         if x + tw > self.view_bar.x() - 8:

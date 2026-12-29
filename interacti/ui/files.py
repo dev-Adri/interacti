@@ -352,15 +352,16 @@ class Files(QObject):
             return
         asset = self.session.scene.assets[body.asset]
         progress = dialogs.ProgressDialog(self.window, "Preparing precise collisions", body.name)
-        self.task = task = Task(lambda report: importers.decompose_asset(asset, progress=report), self)
+        warnings = []
+        self.task = task = Task(lambda report: importers.decompose_asset(asset, progress=report, warnings=warnings), self)
         task.progressed.connect(progress.show_progress)
         progress.cancelled.connect(task.cancel)
-        task.succeeded.connect(lambda new: self._decomposed(asset, new))
+        task.succeeded.connect(lambda new: self._decomposed(asset, new, warnings))
         task.failed.connect(lambda e: self.say("error", str(e) or type(e).__name__))
         task.ended.connect(lambda: progress.accept())
         progress.open()
 
-    def _decomposed(self, old, new):
+    def _decomposed(self, old, new, warnings=()):
         from dataclasses import replace
 
         from ..model import new_id
@@ -371,6 +372,8 @@ class Files(QObject):
                 if b.asset == old.id:
                     b.asset = asset.id
         self.say("ok", f"Collision shape now uses {max(1, len(asset.hulls))} convex pieces")
+        for w in warnings:
+            self.say("warning", w)
 
     # -- exporting ----------------------------------------------------------------------------
     def export(self, path=None):

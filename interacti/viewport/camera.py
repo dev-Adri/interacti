@@ -27,6 +27,8 @@ class Camera:
     def refresh(self) -> None:
         """Recompute everything derived. Call after changing any field."""
         cy, sy, cp, sp = math.cos(self.yaw), math.sin(self.yaw), math.cos(self.pitch), math.sin(self.pitch)
+        # Keep axis-aligned face views exactly on their axis (avoid trig round-off in the basis).
+        cy, sy, cp, sp = (0.0 if abs(v) < 1e-12 else v for v in (cy, sy, cp, sp))
         self.back = np.array([cp * cy, cp * sy, sp])
         self.forward = -self.back
         self.right = np.array([-sy, cy, 0.0])

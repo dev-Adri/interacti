@@ -185,6 +185,8 @@ QSplitter::handle {{ background: {c['bg']}; }}
 #Toast {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 8px; }}
 #ChoiceRow, #ExampleCard {{ background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 8px; text-align: left; }}
 #ChoiceRow:hover, #ExampleCard:hover, #ChoiceRow:focus, #ExampleCard:focus {{ background: {c['accent_soft']}; border-color: {c['accent']}; }}
+#RecentRow {{ background: transparent; border: 1px solid transparent; border-radius: 6px; text-align: left; padding: 2px 8px; }}
+#RecentRow:hover, #RecentRow:focus {{ background: {c['accent_soft']}; border-color: {c['accent']}; }}
 """
 
 

@@ -80,54 +80,85 @@ def main(argv=None) -> int:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     from PySide6.QtCore import QSettings, QTimer
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QMessageBox
 
-    from .viewport.widget import configure_surface_format
-    configure_surface_format()
+    from . import startup
+    startup.configure_surface_format()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Interacti")
     app.setOrganizationName("Interacti")
     app.setDesktopFileName("interacti")
     # a screenshot must not depend on, or change, the user's window layout
-    settings = (QSettings(str(Path(tempfile.mkdtemp(prefix="interacti-")) / "settings.ini"), QSettings.IniFormat)
+    settings = (QSettings(str(Path(tempfile.mkdtemp(prefix="interacti-")) / "settings.ini"), QSettings.Format.IniFormat)
                 if args.screenshot else QSettings("Interacti", "Interacti"))
 
-    from .ui.theme import apply_theme, icon
-    apply_theme(app, args.theme or str(settings.value("theme", "dark")))
-    app.setWindowIcon(icon("logo", "accent"))
-    problem = check_opengl()
-    if problem:
-        print(problem, file=sys.stderr)
-        if not args.screenshot:
-            QMessageBox.critical(None, "Interacti cannot start", problem)
-        return 2
-
-    from .ui.main_window import MainWindow
-    window = MainWindow(settings=settings)
-    if args.mode:
-        window.set_mode(args.mode, remember=False)
-    if args.screenshot:
-        window.resize(*args.size)
-        window.setFixedSize(*args.size)
-    window.show()
-    app.processEvents()
-
+    splash = None
     try:
-        failed = not _open_initial(window, args)
-    except ValueError as e:
-        if args.screenshot:
-            print(e, file=sys.stderr)
-            return 1
-        window.workspace.toast("error", str(e))
-        failed = True
-    if args.screenshot:
-        return 1 if failed else _screenshot(app, window, args)
+        if startup.should_show_splash(args, platform_name=app.platformName()):
+            theme_name = str(args.theme or settings.value("theme", "dark")).lower()
+            splash = startup.StartupSplash(light=theme_name == "light")
+            splash.show()
+            splash.set_stage("Preparing interface", 0.08)
+            app.processEvents()
 
-    install_excepthook(window)
-    QTimer.singleShot(400, window.files.offer_recovery)
-    code = app.exec()
-    sys.excepthook = sys.__excepthook__
-    return code
+        def progress(message, fraction):
+            if splash is not None:
+                splash.set_stage(message, fraction)
+                app.processEvents()
+
+        progress("Applying appearance", 0.22)
+        from .ui.theme import apply_theme
+        apply_theme(app, args.theme or str(settings.value("theme", "dark")))
+        app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "assets" / "logo.png")))
+        progress("Checking graphics support", 0.38)
+        problem = check_opengl()
+        if problem:
+            if splash is not None:
+                splash.close()
+                splash = None
+                app.processEvents()
+            print(problem, file=sys.stderr)
+            if not args.screenshot:
+                QMessageBox.critical(None, "Interacti cannot start", problem)
+            return 2
+
+        progress("Loading workspace", 0.60)
+        from .ui.main_window import MainWindow
+        window = MainWindow(settings=settings)
+        if args.mode:
+            window.set_mode(args.mode, remember=False)
+        if args.screenshot:
+            window.resize(*args.size)
+            window.setFixedSize(*args.size)
+        progress("Showing window", 0.86)
+        window.show()
+        app.processEvents()
+        if splash is not None:
+            splash.finish()
+            splash = None
+            app.processEvents()
+
+        try:
+            failed = not _open_initial(window, args)
+        except ValueError as e:
+            if args.screenshot:
+                print(e, file=sys.stderr)
+                return 1
+            window.workspace.toast("error", str(e))
+            failed = True
+        if args.screenshot:
+            return 1 if failed else _screenshot(app, window, args)
+
+        install_excepthook(window)
+        QTimer.singleShot(400, window.files.offer_recovery)
+        code = app.exec()
+        sys.excepthook = sys.__excepthook__
+        return code
+    finally:
+        if splash is not None:
+            splash.close()
+            splash = None
 
 
 def _open_initial(window, args) -> bool:
@@ -144,8 +175,9 @@ def _open_initial(window, args) -> bool:
             window.files.import_files([path])
     elif args.example:
         window.files.open_example(args.example, ask=False)
-    elif not args.empty:
-        window.files.open_example(ask=False)
+    # Ordinary startup keeps the empty scene so the Start building welcome
+    # panel is shown. --empty is still accepted explicitly, and project,
+    # CAD/mesh, example and recovery paths above are unchanged.
     return True
 
 

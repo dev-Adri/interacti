@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import trimesh
+
+if TYPE_CHECKING:
+    import trimesh
 
 from ..geometry import body_mesh
 from ..mathx import matrix, quat_to_mat, vec
@@ -33,6 +36,7 @@ def _canonical(axis):
 
 
 def world_mesh(scene: Scene, body: Body) -> trimesh.Trimesh:
+    import trimesh
     v, f = body_mesh(scene, body)
     m = matrix(body.position, body.rotation, body.scale)
     mesh = trimesh.Trimesh(v @ m[:3, :3].T + m[:3, 3], f, process=False)
@@ -108,6 +112,7 @@ def _fit_sphere(mesh, faces, points):
 
 
 def _mesh_features(mesh: trimesh.Trimesh) -> list[Feature]:
+    import trimesh
     if len(mesh.faces) == 0:
         return []
     smooth = mesh.face_adjacency[mesh.face_adjacency_angles < SMOOTH_ANGLE]
@@ -155,6 +160,7 @@ def body_features(scene: Scene, body: Body, label: str, mesh: trimesh.Trimesh) -
 
 def nearest_region(a: trimesh.Trimesh, b: trimesh.Trimesh) -> tuple[Feature, float] | None:
     """Middle of the area where the two surfaces come closest, and the approximate gap."""
+    import trimesh
     from scipy.spatial import cKDTree
     if a.area <= 0 or b.area <= 0:
         return None

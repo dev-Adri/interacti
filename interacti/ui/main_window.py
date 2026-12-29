@@ -14,6 +14,7 @@ from ..session import Session
 from ..viewport.widget import Tool, Viewport
 from . import dialogs, theme
 from .ai_join import AIJoin
+from .clearance import ClearanceTool
 from .constraint_tool import TYPES, ConstraintTool
 from .files import Files
 from .inspector import InspectorPanel
@@ -33,7 +34,8 @@ PRIMITIVES = (("box", "Box"), ("sphere", "Sphere"), ("cylinder", "Cylinder"), ("
 DISPLAY = (("grid", "Grid", True), ("constraints", "Joints", True),
            ("all_joints", "Show all joints", False), ("limits", "Joint limits", True),
            ("contacts", "Contact points", False), ("forces", "Contact forces", False), ("shadows", "Shadows", True), ("labels", "Labels", False),
-           ("wireframe", "Wireframe", False), ("xray", "See-through parts", False), ("axes", "Part axes", False))
+           ("wireframe", "Wireframe", False), ("xray", "See-through parts", False), ("axes", "Part axes", False),
+           ("collision_shapes", "Show collision shapes", False))
 SNAP_MOVE = (0.0005, 0.001, 0.005, 0.01, 0.05, 0.1)
 SNAP_TURN = (1, 5, 15, 30, 45, 90)
 GROUPS = ("Simulation", "Tools", "Edit", "Build", "View", "File")
@@ -80,6 +82,8 @@ class MainWindow(QMainWindow):
         self.constraint_tool = ConstraintTool(self.session, self.viewport)
         self.workspace.add_card(self.constraint_tool)
         self.mate = attach_mate_tool(self.session, self.viewport, self.workspace)
+        self.clearance = ClearanceTool(self.session, self.viewport)
+        self.workspace.add_card(self.clearance)
         self.ai_join = AIJoin(self)
         self.welcome = Welcome()
         self.workspace.set_centre(self.welcome)
@@ -184,6 +188,8 @@ class MainWindow(QMainWindow):
         A("hand", "Articulated hand…", self.show_hand_dialog, (), "hand")
 
         A("frame", "Frame selection", self.frame_selection, "F", "frame", "View", "Fit the selection, or everything, in view")
+        A("inspect_clearance", "Inspect clearance…", self.inspect_clearance, "I", "clearance", "View",
+          "Measure the gap between two parts while they move, and see where they touch")
         A("frame_all", "Frame everything", lambda: self.frame(), "Shift+F", None, "View")
         for name, keys in (("front", "1"), ("back", "Ctrl+Shift+1"), ("right", "3"), ("left", "Ctrl+Shift+3"),
                            ("top", "7"), ("bottom", "Ctrl+Shift+7"), ("iso", "0")):
@@ -277,13 +283,15 @@ class MainWindow(QMainWindow):
         for name in ("iso", "front", "back", "left", "right", "top", "bottom"):
             self.angle_menu.addAction(a[f"view_{name}"])
         self.panels_menu = QMenu("Panels", self)
-        menu("&View", "frame", "frame_all", self.angle_menu, self.display_menu, None, self.panels_menu, None,
-             *(f"mode_{k}" for k, _, _ in MODES), None, "theme")
+        menu("&View", "frame", "frame_all", self.angle_menu, self.display_menu, "show_collision_shapes",
+             "inspect_clearance", None,
+             self.panels_menu, None, *(f"mode_{k}" for k, _, _ in MODES), None, "theme")
         menu("&Help", "shortcuts", "examples", None, "about")
 
     def _make_view_bar(self):
         lay = self.workspace.view_layout
         lay.addWidget(tool_button(self.acts["frame"]))
+        lay.addWidget(tool_button(self.acts["inspect_clearance"]))
         for ic, tip, m in (("camera", "View from a direction", self.angle_menu), ("eye", "Choose what is shown", self.display_menu)):
             b = tool_button(icon_name=ic, tip=tip)
             b.setPopupMode(QToolButton.InstantPopup)
@@ -354,6 +362,7 @@ class MainWindow(QMainWindow):
     def _wire(self):
         s, v, c = self.session, self.viewport, self.constraint_tool
         s.scene_changed.connect(self._scene_dirty)
+        s.transform_changed.connect(self._transform_changed)
         s.scene_replaced.connect(self._replaced)
         s.selection_changed.connect(self._selection_changed)
         s.state_changed.connect(self._state_changed)
@@ -384,6 +393,7 @@ class MainWindow(QMainWindow):
         self.mate.finished.connect(self._constraint_tool_closed)
         self.mate.created.connect(lambda cid: self.tabs.setCurrentWidget(self.inspector))
         self.mate.hint_changed.connect(lambda _: self._update_hint())
+        self.clearance.closed.connect(self.workspace.arrange)
         self.ai_join.changed.connect(lambda: (self._update_hint(), self._frame_dirty()))
         self.inspector.pick_anchor_requested.connect(self.begin_reanchor)
         self.inspector.decompose_requested.connect(self.files.decompose)
@@ -396,10 +406,21 @@ class MainWindow(QMainWindow):
         w.import_requested.connect(self.files.import_files)
         w.examples_requested.connect(self.show_examples)
         w.hand_requested.connect(self.show_hand_dialog)
+        w.recent_requested.connect(self.files.open)
+        self.files.recent_changed.connect(self._update_recent)
+        self._update_recent()
+
+    def _update_recent(self):
+        self.welcome.set_recent(self.files.recent())
+        self.workspace.arrange()
 
     def _scene_dirty(self):
         self._scene_stale = self._frame_stale = True
         self._flush_timer.start()
+
+    def _transform_changed(self):
+        self.viewport.update_scene(self.session.scene)
+        self._frame_dirty()
 
     def _frame_dirty(self):
         self._frame_stale = True
@@ -417,9 +438,10 @@ class MainWindow(QMainWindow):
             self._scene_updated()
         if self._frame_stale:
             self._frame_stale = False
-            v.set_poses(self.mate.posed(s.engine.poses()))
+            v.set_poses(self.mate.posed(s.poses()))
             if self.display["constraints"] or self.display["limits"]:
-                v.set_constraint_values(self._constraint_values())
+                # During an OFF transform the scene is ahead of the engine; glyphs derive values from the scene.
+                v.set_constraint_values({} if s.transforming else self._constraint_values())
             v.set_contacts(s.engine.contacts() if self.display["contacts"] or self.display["forces"] else [])
             v.set_drag_line(s.engine.drag_line)
             self._place_gizmo()
@@ -455,6 +477,7 @@ class MainWindow(QMainWindow):
     def _replaced(self):
         self.constraint_tool.cancel()
         self.mate.cancel()
+        self.clearance.close_card()
         for t in list(self.workspace.toasts):
             if not t.sticky:
                 t.dismiss()
@@ -474,6 +497,7 @@ class MainWindow(QMainWindow):
         self.viewport.physics_drag = s.playing
         self.top_bar.show_state(s.simulating, s.paused, s.speed)
         self._show_simulation()
+        self._auto_move_selected_joint()
         for v, act in self.speed_acts.items():
             act.setChecked(v == s.speed)
         self._document_changed()                # undo may now take back the run
@@ -496,9 +520,20 @@ class MainWindow(QMainWindow):
     def _selection_changed(self):
         s = self.session
         self.viewport.set_selection(s.selected_bodies, s.selected_constraints)
+        self._auto_move_selected_joint()
         self._update_hint()
         self._update_actions()
         self._frame_dirty()
+
+    def _auto_move_selected_joint(self):
+        """Show the Move arrows for one selected joint when the Select tool is active during assembly."""
+        s = self.session
+        if (self.tool is Tool.SELECT and s.editable and not s.simulating
+                and not s.selected_bodies and len(s.selected_constraints) == 1
+                and not self.constraint_tool.active and not self.mate.active
+                and not self.ai_join.picking and self.viewport.tool is not Tool.PICK
+                and not self._gizmo_active):
+            self.set_tool(Tool.MOVE)
 
     def _update_actions(self):
         s = self.session
@@ -611,6 +646,8 @@ class MainWindow(QMainWindow):
         elif self.mate.active:
             self.mate.cancel()
         elif not self.ai_join.cancel():
+            if not (self.session.selected_bodies or self.session.selected_constraints):
+                self.clearance.close_card()
             self.session.select()
             self.viewport.setFocus()
 
@@ -660,12 +697,21 @@ class MainWindow(QMainWindow):
         self.mate.begin()
         self._constraint_tool_opened()
 
+    def inspect_clearance(self):
+        self.ai_join.close()
+        self.mate.cancel()
+        self.constraint_tool.cancel()
+        self.clearance.begin()
+        self.workspace.arrange()
+
     def _confirm(self):
         (self.mate if self.mate.active else self.constraint_tool).confirm()
 
     def _constraint_tool_opened(self):
         on = self.constraint_tool.active or self.mate.active
         self.confirm_keys.setEnabled(on)
+        if on:
+            self.clearance.close_card()         # the cards share one place
         self.welcome.setVisible(not on and not self.session.scene.bodies)
         self._update_hint()
         self._frame_dirty()
@@ -674,6 +720,7 @@ class MainWindow(QMainWindow):
     def _constraint_tool_closed(self):
         self.confirm_keys.setEnabled(False)
         self.viewport.set_tool(self.tool)
+        self._auto_move_selected_joint()
         self._update_hint()
         self._frame_dirty()
         self.workspace.arrange()
@@ -858,6 +905,7 @@ class MainWindow(QMainWindow):
         if len(bodies) in (1, 2):
             m.addAction(a["mate"])
             m.addAction(a["ai_join"])
+            m.addAction(a["inspect_clearance"])
         m.addSeparator()
         for k in ("duplicate", "rename"):
             m.addAction(a[k])
@@ -1025,6 +1073,7 @@ class MainWindow(QMainWindow):
         self.constraint_tool.cancel()
         self.mate.cancel()
         self.ai_join.close()
+        self.clearance.shutdown()
         self.settings.setValue("layout/version", LAYOUT_VERSION)
         self.settings.setValue("layout/geometry", self.saveGeometry())
         self.settings.setValue("layout/state", self.saveState(LAYOUT_VERSION))

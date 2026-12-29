@@ -43,6 +43,8 @@ class RawFile:
     y_up: bool = False
     split: bool = False                 # disconnected pieces are separate parts
     warnings: list[str] = field(default_factory=list)
+    exact: bool = False                 # CAD: every mesh stands for an exact shape
+    breps: dict = field(default_factory=dict)       # key into meshes -> exact CAD shape (bytes), file units
 
 
 def read_bytes(path: Path) -> bytes:

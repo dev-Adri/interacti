@@ -14,6 +14,8 @@ from .overlay import IconLabel, hbox, label, vbox
 from .segmented import Segmented
 from .welcome import ChoiceRow
 
+CAD_FILES = {".step", ".stp", ".iges", ".igs", ".brep"}
+
 
 # -- questions that need an answer before continuing -------------------------------------------
 def ask_save(parent, name: str) -> str:
@@ -94,9 +96,11 @@ class ImportDialog(Dialog):
         self.body.addLayout(f)
         self.split = QCheckBox("Import separate solids as separate parts")
         self.split.setChecked(True)
-        self.decompose = QCheckBox("Precise collisions for hollow or concave shapes")
+        self.decompose = QCheckBox("Precise collisions: keep holes and slots open")
+        # CAD parts usually have holes that matter; scans are slow to fit and rarely need it
+        self.decompose.setChecked(all(p.suffix.lower() in CAD_FILES for p in paths))
         note = label("Splits each part into convex pieces, so that pegs fit in holes and hooks can catch. "
-                     "Slower to import and to simulate.", muted=True, wrap=True)
+                     "Slower to import and to simulate. When off, holes are filled in for collisions.", muted=True, wrap=True)
         note.setIndent(22)
         col = vbox(spacing=6)
         for w in (self.split, self.decompose, note):

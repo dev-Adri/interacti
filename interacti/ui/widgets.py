@@ -401,19 +401,27 @@ class QuantityEdit(QWidget):
     Shift = 10x faster, Ctrl = 10x finer.
     """
     valueEdited = Signal(float)         # SI
+    previewEdited = Signal(float)       # opt-in live typing preview (SI)
+    previewCancelled = Signal()         # opt-in live preview abandoned
     editingDone = Signal()              # a scrub ended
 
     def __init__(self, kind="number", label="", minimum=-math.inf, maximum=math.inf, tip="", prefix="", axis=None,
-                 length_unit="mm", show_unit=True, parent=None):
+                 length_unit="mm", show_unit=True, parent=None, live_preview=False, live=False):
         super().__init__(parent)
         self.kind, self.minimum, self.maximum = kind, minimum, maximum
         self.length_unit, self.show_unit = length_unit, show_unit
         self._unit = None               # explicit override
         self._value, self._mixed = 0.0, False
+        self.live = bool(live_preview or live)
+        self._shown_text = ""
+        self._edit_origin = None        # (value, mixed, text) before a live edit
+        self._previewing = False
         self.invalid = ""
         self._scrub = None
         self._grams = False
         self.field = _Field(self)
+        if self.live:
+            self.field.textEdited.connect(self._text_edited)
         self.field.prefix, self.field.prefix_axis = prefix, axis
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -477,6 +485,8 @@ class QuantityEdit(QWidget):
     def setValue(self, value: float):
         """Show a value without emitting. Text being typed is left alone."""
         value = float(value)
+        if self.live and self.field.isModified():
+            return
         if value == self._value and not self._mixed:
             return
         self._value, self._mixed = value, False
@@ -500,6 +510,7 @@ class QuantityEdit(QWidget):
             self.field.setText(text)
             if selected:
                 self.field.selectAll()
+        self._shown_text = text
         self.field.setModified(False)
 
     def set_invalid(self, reason: str):
@@ -509,9 +520,37 @@ class QuantityEdit(QWidget):
             self.field.update()
 
     # -- editing
+    def _words(self):
+        words = dict(unit_words(self.kind))
+        if self._unit:
+            words[self._unit.suffix.lower()] = self._unit.factor
+        return words
+
+    def _text_edited(self, _text):
+        if not self.live:
+            return
+        if self._edit_origin is None:
+            self._edit_origin = (self._value, self._mixed, self._shown_text)
+        text = self.field.text().strip()
+        if not text:
+            return
+        try:
+            value = parse_quantity(text, self.unit().factor, self._words())
+        except ValueError:
+            return                              # incomplete or invalid: keep the last valid preview
+        value = min(max(value, self.minimum), self.maximum)
+        self.set_invalid("")
+        if value == self._value and not self._mixed:
+            return
+        self._value, self._mixed = value, False
+        self._previewing = True
+        self.previewEdited.emit(value)
+
     def _emit(self, value):
         value = min(max(value, self.minimum), self.maximum)
         self.field.setModified(False)
+        self._edit_origin = None
+        self._previewing = False
         changed = value != self._value or self._mixed
         self.setValue(value)
         self._show()
@@ -527,24 +566,50 @@ class QuantityEdit(QWidget):
         if not text:
             self.revert()
             return
-        words = dict(unit_words(self.kind))
-        if self._unit:
-            words[self._unit.suffix.lower()] = self._unit.factor
         try:
-            value = parse_quantity(text, self.unit().factor, words)
+            value = parse_quantity(text, self.unit().factor, self._words())
         except ValueError as e:
-            if keep_invalid:
+            if self.live:
+                self.revert()
+            elif keep_invalid:
                 self.set_invalid(str(e))
             else:
                 self.revert()
             return
         self.set_invalid("")
-        self._emit(value)
+        if not self.live:
+            self._emit(value)
+            return
+        value = min(max(value, self.minimum), self.maximum)
+        origin = self._edit_origin
+        was_previewing = self._previewing
+        self.field.setModified(False)
+        self._edit_origin = None
+        self._previewing = False
+        if origin is not None and value == origin[0] and not origin[1]:
+            self._value, self._mixed = origin[0], origin[1]
+            self._show()
+            if was_previewing:
+                self.previewCancelled.emit()
+            return
+        changed = was_previewing or origin is not None and (value != origin[0] or origin[1])
+        self._value, self._mixed = value, False
+        self._show()
+        if changed:
+            self.valueEdited.emit(value)
 
     def revert(self):
+        origin = self._edit_origin
+        was_previewing = self._previewing
         self.field.setModified(False)
+        self._edit_origin = None
+        self._previewing = False
         self.set_invalid("")
+        if self.live and origin is not None:
+            self._value, self._mixed = origin[0], origin[1]
         self._show()
+        if was_previewing:
+            self.previewCancelled.emit()
 
     def _step(self) -> float:
         u = self.unit()
@@ -585,9 +650,11 @@ class QuantityEdit(QWidget):
 class VectorEdit(QWidget):
     """X, Y, Z on one line. ``valueEdited`` carries the full SI triple and the index that changed."""
     valueEdited = Signal(object, int)
+    previewEdited = Signal(object, int)
+    previewCancelled = Signal()
 
     def __init__(self, kind="length", label="", minimum=-math.inf, maximum=math.inf, tip="", length_unit="mm",
-                 letters="XYZ", parent=None):
+                 letters="XYZ", parent=None, live_preview=False, live=False):
         super().__init__(parent)
         self.kind, self.length_unit = kind, length_unit
         lay = QVBoxLayout(self)
@@ -613,9 +680,12 @@ class VectorEdit(QWidget):
         row.setSpacing(6)
         self.fields = []
         for i, letter in enumerate(letters):
-            f = QuantityEdit(kind, minimum=minimum, maximum=maximum, prefix=letter, axis=i, tip=tip, show_unit=False)
+            f = QuantityEdit(kind, minimum=minimum, maximum=maximum, prefix=letter, axis=i, tip=tip, show_unit=False,
+                             live_preview=live_preview or live)
             f.field.setAccessibleName(f"{label} {letter}")
             f.valueEdited.connect(lambda _v, i=i: self.valueEdited.emit(self.value(), i))
+            f.previewEdited.connect(lambda _v, i=i: self.previewEdited.emit(self.value(), i))
+            f.previewCancelled.connect(lambda: self.previewCancelled.emit())
             row.addWidget(f, 1)
             self.fields.append(f)
         lay.addLayout(row)
@@ -2065,6 +2135,7 @@ class Panel(QWidget):
         self._live_timer.setInterval(self.LIVE_MS)
         self._live_timer.timeout.connect(self._live_tick)
         session.scene_changed.connect(self.sync)
+        session.transform_changed.connect(self.sync)
         session.selection_changed.connect(self.sync)
         session.state_changed.connect(self.sync)
         session.frame.connect(self._on_frame)

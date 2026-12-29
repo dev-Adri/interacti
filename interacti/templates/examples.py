@@ -126,12 +126,50 @@ def _domino(s, i, at, heading, color, group, size=(0.012, 0.042, 0.084)):
     return b
 
 
+_SPLINE_MAX_DIRECT = 64
+
+
+def _not_a_knot_cubic(u, y, x):
+    """Evaluate a not-a-knot cubic spline at `x` using only small NumPy linear algebra."""
+    u = np.asarray(u, float)
+    y = np.asarray(y, float)
+    x = np.asarray(x, float)
+    n = len(u)
+    h = np.diff(u)
+    A = np.zeros((n, n), float)
+    rhs = np.zeros((n,) + y.shape[1:], float)
+    # Interior continuity equations for the second derivatives.
+    for i in range(1, n - 1):
+        A[i, i - 1] = h[i - 1]
+        A[i, i] = 2 * (h[i - 1] + h[i])
+        A[i, i + 1] = h[i]
+        rhs[i] = 6 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1])
+    # Not-a-knot boundary conditions (continuous third derivative at the inner knots).
+    A[0, 0], A[0, 1], A[0, 2] = h[1], -(h[0] + h[1]), h[0]
+    A[-1, -3], A[-1, -2], A[-1, -1] = h[-1], -(h[-2] + h[-1]), h[-2]
+    m = np.linalg.solve(A, rhs)
+
+    k = np.clip(np.searchsorted(u, x, side="right") - 1, 0, n - 2)
+    left = u[k + 1] - x
+    right = x - u[k]
+    hi = h[k]
+    if m.ndim > 1:
+        left, right, hi = left[:, None], right[:, None], hi[:, None]
+    return (m[k] * left ** 3 / (6 * hi) + m[k + 1] * right ** 3 / (6 * hi)
+            + (y[k] - m[k] * hi ** 2 / 6) * left / hi
+            + (y[k + 1] - m[k + 1] * hi ** 2 / 6) * right / hi)
+
+
 def _domino_path(s, points, group, colors, spacing=0.036):
     """Evenly spaced dominoes along a smooth path through 2-D points; returns the first position and heading."""
-    from scipy.interpolate import CubicSpline
     pts = np.asarray(points, float)
     u = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
-    fine = CubicSpline(u, pts)(np.linspace(0, u[-1], 2000))
+    x = np.linspace(0, u[-1], 2000)
+    if 4 <= len(pts) <= _SPLINE_MAX_DIRECT:
+        fine = _not_a_knot_cubic(u, pts, x)
+    else:
+        from scipy.interpolate import CubicSpline
+        fine = CubicSpline(u, pts)(x)
     along = np.r_[0, np.cumsum(np.linalg.norm(np.diff(fine, axis=0), axis=1))]
     n = int(along[-1] / spacing) + 1
     for i in range(n):

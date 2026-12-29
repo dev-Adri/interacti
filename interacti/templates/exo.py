@@ -181,6 +181,12 @@ def build_exo_example() -> Scene:
         if finger == "Index":                 # passive tissue: a slight pull to a relaxed, centred posture
             joints["Index MCP"].stiffness, joints["Index MCP"].rest = 0.04, np.radians(35)
 
+    # The plate, links and cuffs are convex solids without holes, so the hull MuJoCo collides is their visible shape.
+    # As with the hand's own meshes, triangle checks among them would only repeat that; other meshes are still checked.
+    for body in scene.bodies.values():
+        if body.group == "Exoskeleton" and body.shape == "mesh":
+            scene.assets[body.asset].trust_hulls = True
+
     # Fixed and hinged attachments already exclude their own two bodies through their constraints. The remaining
     # exclusions are only pairs whose geometry shares a mounting surface, pivots on the same pin, or wraps a joint.
     by_name = {b.name: b for b in scene.bodies.values()}

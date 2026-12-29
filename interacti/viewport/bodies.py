@@ -34,6 +34,31 @@ class BodySet:
         self.matrices = np.tile(np.eye(4), (n, 1, 1))
         self.refresh()
 
+    def update(self, scene, cache) -> bool:
+        """Update transforms from a scene with the same bodies and meshes. False if it needs a rebuild."""
+        rows = []
+        for b in (scene.bodies.values() if scene else ()):
+            key, mesh = cache.get(scene, b)
+            rows.append((str(key), key, mesh, b))
+        rows.sort(key=lambda r: r[0])
+        if [r[0] for r in rows] != [str(k) for k in self.keys] or [r[3].id for r in rows] != self.ids:
+            return False
+        self.keys, self.meshes = [r[1] for r in rows], [r[2] for r in rows]
+        bodies = [r[3] for r in rows]
+        self.names = [b.name for b in bodies]
+        self.dynamic = np.array([b.motion == "dynamic" for b in bodies], bool)
+        self.visible = np.array([b.visible for b in bodies], bool)
+        self.colors = np.array([(*b.color, 1.0)[:4] for b in bodies], float).reshape(len(bodies), 4)
+        self.scales = np.array([b.scale for b in bodies], float).reshape(len(bodies), 3)
+        self.positions = np.array([b.position for b in bodies], float).reshape(len(bodies), 3)
+        self.quats = np.array([b.rotation for b in bodies], float).reshape(len(bodies), 4)
+        self.local_centers = np.array([m.center for m in self.meshes], float).reshape(len(bodies), 3) * self.scales
+        self.halves = np.array([m.half for m in self.meshes], float).reshape(len(bodies), 3) * self.scales
+        self.radii = np.linalg.norm(self.halves, axis=1)
+        self.texels[:, 4] = self.colors
+        self.refresh()
+        return True
+
     def __len__(self):
         return len(self.ids)
 

@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 
 CREASE = np.cos(np.radians(35))
 CHUNK = 64
@@ -16,6 +14,46 @@ def _merge(v, f):
     key = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
     _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
     return v[first], inverse[f]
+
+
+SCIPY_COMPONENTS_FROM = 4096
+
+
+def _components(a, b, n):
+    """Connected components of an undirected graph with n nodes.
+
+    Small primitives use the lightweight pure-Python implementation so normal startup never imports
+    scipy; large CAD meshes use scipy's C implementation to stay fast.
+    """
+    if n >= SCIPY_COMPONENTS_FROM:
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        return connected_components(
+            coo_matrix((np.ones(len(a), np.int8), (a, b)), shape=(n, n)), directed=False)
+
+    parent = list(range(n))
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for x, y in zip(a.tolist(), b.tolist(), strict=False):
+        rx, ry = root(x), root(y)
+        if rx != ry:
+            parent[rx] = ry
+    labels = {}
+    out = np.empty(n, np.int32)
+    next_label = 0
+    for x in range(n):
+        rx = root(x)
+        label = labels.get(rx)
+        if label is None:
+            label = labels[rx] = next_label
+            next_label += 1
+        out[x] = label
+    return next_label, out
 
 
 def split_normals(vertices, faces):
@@ -48,7 +86,7 @@ def split_normals(vertices, faces):
     p2 = np.where(flipped, s2, following[s2])
     q2 = np.where(flipped, following[s2], s2)
     i, j = np.concatenate([s1, following[s1]]), np.concatenate([p2, q2])
-    count, label = connected_components(coo_matrix((np.ones(len(i), np.int8), (i, j)), shape=(3 * m, 3 * m)), directed=False)
+    count, label = _components(i, j, 3 * m)
 
     def angle(p, q, r):
         x, y = q - p, r - p

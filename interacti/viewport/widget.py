@@ -14,16 +14,19 @@ from . import overlays
 from .aids import Aids
 from .bodies import BodySet
 from .camera import VIEWS, Camera
+from .collision import CollisionLayer
 from .gizmo import Gizmo, GizmoDelta, Tool
 from .glyphs import DRAFT, Batch, Builder, ConstraintLayer
+from .inspection import GREEN, InspectionLayer
 from .meshes import MeshCache
 from .picking import Hit, cast_bodies
 from .theme import THEMES
 
 DRAG_PX = 3.0           # movement below this is a click
 HOLD_MS = 140           # a still press on a body becomes a physics grab after this
+FACE_VIEWS = frozenset(("front", "back", "left", "right", "top", "bottom"))
 FLAGS = dict(grid=True, constraints=True, limits=True, contacts=False, forces=False, shadows=True, labels=False,
-             wireframe=False, xray=False, axes=False, all_joints=False)
+             wireframe=False, xray=False, axes=False, all_joints=False, collision_shapes=False)
 DENSE_JOINTS = 16       # with more enabled joints than this, only those of the selection are drawn
 Mods, Btn = Qt.KeyboardModifier, Qt.MouseButton
 
@@ -70,11 +73,14 @@ class Viewport(QOpenGLWidget):
         self.setAcceptDrops(True)
         self.setMinimumSize(120, 90)
         self.camera = Camera()
+        self._perspective_pref = self.camera.perspective
         self.theme = THEMES["dark"]
         self.flags = dict(FLAGS)
         self.meshes = MeshCache()
         self.bodies = BodySet()
         self.constraint_layer = ConstraintLayer()
+        self.collision_layer = CollisionLayer()
+        self.inspection_layer = InspectionLayer()
         self.aids = Aids()
         self.gizmo = Gizmo()
         self.cube = overlays.ViewCube()
@@ -122,6 +128,25 @@ class Viewport(QOpenGLWidget):
         self._values = {}
         self._poses_changed()
         self._restyle()
+
+    def update_scene(self, scene) -> None:
+        """Refresh a live edit (e.g. a gizmo drag) without rebuilding meshes or constraint geometry."""
+        if scene is self.scene:
+            self._values = {}
+            self._glyphs_stale = True
+            self._poses_changed()
+            return
+        if not self.bodies.update(scene, self.meshes):
+            self.set_scene(scene)
+            return
+        self.scene = scene
+        self.meshes.prune(set(self.bodies.keys))
+        self.has_ground = scene.world.ground if scene else False
+        self.length_unit = scene.world.length_unit if scene else "mm"
+        self._values = {}
+        self._glyphs_stale = True
+        self._poses_changed()
+        self._flag_bodies()
 
     def set_poses(self, poses) -> None:
         self.bodies.set_poses(poses)
@@ -187,6 +212,16 @@ class Viewport(QOpenGLWidget):
         self._drag_line = line
         self.update()
 
+    def set_inspection(self, result, color=GREEN, text="") -> None:
+        """Show a clearance result (see interacti.inspection.Inspection) in world coordinates; None removes it."""
+        if result is None:
+            if self.inspection_layer.batch.empty:
+                return
+            self.inspection_layer.clear()
+        else:
+            self.inspection_layer.set(result.point_a, result.point_b, (result.triangles_a, result.triangles_b), color, text)
+        self.update()
+
     def set_draft_constraint(self, constraint) -> None:
         self._draft = constraint
         self._restyle()
@@ -201,10 +236,19 @@ class Viewport(QOpenGLWidget):
         self.update()
 
     # -- camera ---------------------------------------------------------------------------
+    def _show_perspective(self, on: bool) -> None:
+        on = bool(on)
+        if self.camera.perspective != on:
+            self.camera.perspective = on
+            self._fit_depth()
+            self.update()
+
+    def _restore_perspective(self) -> None:
+        self._show_perspective(self._perspective_pref)
+
     def set_perspective(self, on: bool) -> None:
-        self.camera.perspective = bool(on)
-        self._fit_depth()
-        self.update()
+        self._perspective_pref = bool(on)
+        self._show_perspective(on)
 
     def frame(self, body_ids=None) -> None:
         """Fit the given bodies (default: all visible ones) in view."""
@@ -218,7 +262,12 @@ class Viewport(QOpenGLWidget):
         self._fly_to(target=target, distance=distance)
 
     def view(self, name: str) -> None:
-        self.look_from(*(math.radians(a) for a in VIEWS[name]))
+        key = name.lower()
+        if key in FACE_VIEWS:
+            self._show_perspective(False)       # axis face views are true 2D orthographic
+        elif key == "iso":
+            self._restore_perspective()
+        self.look_from(*(math.radians(a) for a in VIEWS[key]))
 
     def look_from(self, yaw: float, pitch: float) -> None:
         self.finish_animation()
@@ -584,8 +633,12 @@ class Viewport(QOpenGLWidget):
             yield "axes", self.aids.place_axes(cam, self.bodies)
         if self.flags["constraints"]:
             yield "constraints", self.constraint_layer.batch
+        if self.flags["collision_shapes"]:
+            yield "collision_shapes", self.collision_layer.place(self.scene, self.bodies)
         if (self.flags["contacts"] or self.flags["forces"]) and self._contacts:
             yield "contacts", self.aids.place_contacts(cam, self._contacts, self.flags["contacts"], self.flags["forces"])
+        if not self.inspection_layer.batch.empty:
+            yield "inspection", self.inspection_layer.place(cam)
         if self._drag_line is not None:
             yield "drag", self.aids.place_drag(cam, self._drag_line)
         if self._reticle is not None:
@@ -637,6 +690,7 @@ class Viewport(QOpenGLWidget):
         overlays.draw_constraint_labels(kit, self, taken)
         if self.flags["labels"]:
             overlays.draw_body_labels(kit, self, taken)
+        overlays.draw_inspection_label(kit, self, taken)
         overlays.draw_limit_handles(kit, self)
         overlays.draw_gizmo(kit, self)
         self.cube.draw(kit, self.camera, dpr)
@@ -757,6 +811,7 @@ class Viewport(QOpenGLWidget):
             if mods & Mods.ShiftModifier:
                 self.camera.pan(dx, dy)
             else:
+                self._restore_perspective()
                 self.camera.orbit(dx, dy)
             self._reticle = None
             self.update()
@@ -824,7 +879,12 @@ class Viewport(QOpenGLWidget):
             self._tool_cursor()
             self.drag_finished.emit()
         elif mode == "cube" and still:
-            self.look_from(*self.cube.direction(press["cube"]))
+            hit = press["cube"]
+            if isinstance(hit, str):
+                self.view(hit.lower())
+            else:
+                self._restore_perspective()
+                self.look_from(*self.cube.direction(hit))
         elif mode == "navigate" and still and press["button"] == Btn.RightButton:
             self.context_hit = hit = self.pick(p)
             if not (hit and hit.constraint):

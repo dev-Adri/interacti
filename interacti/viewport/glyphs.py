@@ -10,7 +10,6 @@ import itertools
 from functools import lru_cache
 
 import numpy as np
-import trimesh
 
 from .picking import segment_distance
 from .theme import DISABLED, HIGHLIGHT, LIMIT
@@ -50,26 +49,97 @@ class Batch:
         return Batch(copy(self.solid), copy(self.sheer), copy(self.lines), n * k)
 
 
+def _soup(vertices, faces):
+    """Flat triangle lists and per-corner normals for a small primitive."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces, int)
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    fn = np.cross(b - a, c - a)
+    length = np.linalg.norm(fn, axis=1)
+    fn = fn / np.maximum(length, 1e-30)[:, None]
+    return v[f].reshape(-1, 3), np.repeat(fn, 3, axis=0)
+
+
+def _icosphere(levels=2):
+    phi = (1 + np.sqrt(5)) / 2
+    v = np.array([[-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+                  [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+                  [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1]], float)
+    v /= np.linalg.norm(v, axis=1)[:, None]
+    f = np.array([[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+                  [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+                  [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+                  [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]], int)
+    for _ in range(levels):
+        mid = {}
+        out = []
+        for a, b, c in f:
+            for i, j in ((a, b), (b, c), (c, a)):
+                key = (min(i, j), max(i, j))
+                if key not in mid:
+                    m = (v[i] + v[j]) / 2
+                    mid[key] = len(v)
+                    v = np.vstack([v, m / np.linalg.norm(m)])
+            ab, bc, ca = mid[(min(a, b), max(a, b))], mid[(min(b, c), max(b, c))], mid[(min(c, a), max(c, a))]
+            out += [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]
+        f = np.array(out, int)
+    return v, f
+
+
+def _cylinder(sections=24, cone=False):
+    t = np.linspace(0, 2 * np.pi, sections, endpoint=False)
+    ring = np.column_stack([np.cos(t), np.sin(t), np.zeros(sections)])
+    if cone:
+        v = np.vstack([[0, 0, 0], ring, [0, 0, 1]])
+        positions, normals = [], []
+        for i in range(sections):
+            j = (i + 1) % sections
+            a, b, tip = v[1 + i], v[1 + j], v[sections + 1]
+            fn = np.cross(b - a, tip - a)
+            fn /= max(np.linalg.norm(fn), 1e-30)
+            na, nb = np.array([a[0], a[1], fn[2]]), np.array([b[0], b[1], fn[2]])
+            na[:2] /= max(np.linalg.norm(na[:2]), 1e-30)
+            nb[:2] /= max(np.linalg.norm(nb[:2]), 1e-30)
+            positions += [a, b, tip]
+            normals += [na, nb, fn]
+        for i in range(sections):
+            j = (i + 1) % sections
+            positions += [v[0], v[1 + j], v[1 + i]]
+            normals += [[0, 0, -1]] * 3
+        return np.asarray(positions, float), np.asarray(normals, float)
+    v = np.vstack([ring - [0, 0, 1], ring + [0, 0, 1], [[0, 0, -1], [0, 0, 1]]])
+    bottom_c, top_c = 2 * sections, 2 * sections + 1
+    positions, normals = [], []
+    for i in range(sections):
+        j = (i + 1) % sections
+        a, b = v[i], v[j]
+        c, d = v[sections + j], v[sections + i]
+        na, nb = np.array([a[0], a[1], 0.0]), np.array([b[0], b[1], 0.0])
+        na /= np.linalg.norm(na)
+        nb /= np.linalg.norm(nb)
+        positions += [a, b, c, a, c, d]
+        normals += [na, nb, nb, na, nb, na]
+        positions += [v[bottom_c], v[j], v[i]]
+        normals += [[0, 0, -1]] * 3
+        positions += [v[top_c], v[sections + i], v[sections + j]]
+        normals += [[0, 0, 1]] * 3
+    return np.asarray(positions, float), np.asarray(normals, float)
+
+
 @lru_cache(maxsize=None)
 def _unit(kind: str):
-    """Flat (positions, normals) triangle lists."""
+    """Flat (positions, normals) triangle lists, generated without heavy mesh imports."""
     if kind == "box":
-        m = trimesh.creation.box(extents=(2, 2, 2))
-        n = np.repeat(m.face_normals, 3, axis=0)
-    elif kind == "sphere":
-        m = trimesh.creation.icosphere(subdivisions=2, radius=1)
-        n = m.vertices[m.faces].reshape(-1, 3)
-    else:
-        m = (trimesh.creation.cylinder(radius=1, height=2, sections=24) if kind == "cylinder"
-             else trimesh.creation.cone(radius=1, height=1, sections=24))
-        v = m.vertices[m.faces].reshape(-1, 3)
-        fn = np.repeat(m.face_normals, 3, axis=0)
-        side = np.abs(fn[:, 2]) < 0.9
-        n = fn.copy()
-        n[side, :2] = v[side, :2] / np.maximum(np.linalg.norm(v[side, :2], axis=1), 1e-9)[:, None]
-        tip = side & (np.linalg.norm(v[:, :2], axis=1) < 1e-6)
-        n[tip] = fn[tip]
-    return m.vertices[m.faces].reshape(-1, 3), n
+        v = np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                      [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], float)
+        f = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                      [1, 2, 6], [1, 6, 5], [0, 4, 7], [0, 7, 3],
+                      [3, 7, 6], [3, 6, 2], [0, 1, 5], [0, 5, 4]], int)
+        return _soup(v, f)
+    if kind == "sphere":
+        v, f = _icosphere(2)
+        return v[f].reshape(-1, 3), v[f].reshape(-1, 3)
+    return _cylinder(24, cone=kind != "cylinder")
 
 
 def arc(radius, a0, a1, plane="xy", steps=None):
@@ -291,6 +361,7 @@ def perpendicular(d) -> np.ndarray:
 
 
 ANGULAR = ("hinge", "universal", "ball")
+FLIP = np.diag([1.0, -1.0, -1.0])       # half a turn about X, as used when swapping joint sides
 DRAFT = "__draft__"
 
 
@@ -367,6 +438,16 @@ class ConstraintLayer:
         RA, RB = rot[self.ia] @ self.ra, rot[self.ib] @ self.rb
         PA = pos[self.ia] + np.einsum("nij,nj->ni", rot[self.ia], self.pa)
         PB = pos[self.ib] + np.einsum("nij,nj->ni", rot[self.ib], self.pb)
+        # A slider with a movable A and a static (or world) B is drawn from B's fixed side, using the
+        # same reversed frames as swapping the sides: the coordinate, limits and signs stay unchanged.
+        dynamic = np.append(bodies.dynamic, False)
+        seen = np.array([c.type == "slider" and dynamic[self.ia[i]] and not dynamic[self.ib[i]]
+                         for i, c in enumerate(self.items)], bool)
+        if seen.any():
+            RA, RB, PA, PB = RA.copy(), RB.copy(), PA.copy(), PB.copy()
+            a_mat, b_mat, a_pos, b_pos = RA[seen].copy(), RB[seen].copy(), PA[seen].copy(), PB[seen].copy()
+            RA[seen], RB[seen] = b_mat @ FLIP, a_mat @ FLIP
+            PA[seen], PB[seen] = b_pos, a_pos
         gap = PB - PA
         length = np.linalg.norm(gap, axis=1)
         rel = np.einsum("nji,njk->nik", RA, RB)

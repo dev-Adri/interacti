@@ -6,7 +6,6 @@ from collections import Counter
 from functools import lru_cache
 
 import numpy as np
-import trimesh
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget
 
@@ -171,6 +170,7 @@ _volumes: dict[str, tuple] = {}
 @lru_cache(maxsize=128)
 def _primitive_volume(shape, items):
     from ..model import Body
+    import trimesh
     v, f = body_mesh(None, Body(shape=shape, size=dict(items)))
     return float(trimesh.Trimesh(v, f, process=False).volume)
 
@@ -179,6 +179,7 @@ def body_volume(scene, b) -> tuple[float, bool]:
     """(m^3, exact). Open meshes fall back to their convex hull."""
     if b.shape == "mesh":
         a = scene.assets[b.asset]
+        import trimesh
         hit = _volumes.get(a.id)
         if hit is None or hit[0] is not a.vertices:
             m = trimesh.Trimesh(a.vertices, a.faces, process=True)
@@ -209,6 +210,7 @@ class InspectorPanel(Panel):
         self._show_blocked = ""
         self._limit_cid = None
         self._limit_updater = None
+        self._anchor_preview = None
         self.session.limits_changed.connect(self._on_limits_changed)
         self.refresh()
 
@@ -948,15 +950,53 @@ class InspectorPanel(Panel):
                 self._quantity(sec, "constraints", ids, "rest2", "Second rest", "angle", "Rest value of the second axis", -math.inf)
 
     # placement
+    def _write_anchor(self, s, c, position, side=None):
+        from ..mathx import relative
+        if side:
+            body = c.body_a if side == "a" else c.body_b
+            p, _ = relative(*s.body_frame(body), position, (1, 0, 0, 0))
+            setattr(c, f"pos_{side}", p.tolist())
+        else:
+            delta = np.array(position, float) - s.world_frame(c)[0]
+            for end in "ab":
+                body = c.body_a if end == "a" else c.body_b
+                p, q = s.world_frame(c, end)
+                p, q = relative(*s.body_frame(body), p + delta, q)
+                setattr(c, f"pos_{end}", p.tolist())
+                setattr(c, f"rot_{end}", q.tolist())
+
+    def preview_anchor(self, cid, position, side=None):
+        """Opt-in live preview while typing an anchor coordinate: no undo entry until commit."""
+        if not self.session.editable or cid not in self.scene.constraints:
+            return
+        if self._anchor_preview is None:
+            if not self.session.begin_transform():
+                return
+            self._anchor_preview = (cid, side)
+        c = self.scene.constraints.get(cid)
+        if c is None:
+            return
+        self._write_anchor(self.scene, c, position, side)
+        self.session.transform_changed.emit()
+        self.session.frame.emit()
+
+    def cancel_anchor_preview(self, cid=None, side=None):
+        if self._anchor_preview is None:
+            return
+        if cid is not None and self._anchor_preview != (cid, side):
+            return
+        self._anchor_preview = None
+        self.session.end_transform(commit=False)
+
     def move_anchor(self, cid, position, side=None):
         """World position of both sides together, or of one end of a spring or link."""
-        from ..mathx import relative
+        if self._anchor_preview is not None:
+            self._anchor_preview = None
+            self.session.end_transform(commit=False)
         with self.session.edit("Move anchor", merge=f"anchor{side}:{cid}") as s:
             c = s.constraints[cid]
             if side:
-                body = c.body_a if side == "a" else c.body_b
-                p, _ = relative(*s.body_frame(body), position, (1, 0, 0, 0))
-                setattr(c, f"pos_{side}", p.tolist())
+                self._write_anchor(s, c, position, side)
             else:
                 self._transform_constraint(cid, kind="move", translation=np.array(position, float) - s.world_frame(c)[0])
 
@@ -997,8 +1037,10 @@ class InspectorPanel(Panel):
         if link or self.at_least("balanced"):
             for side in ("a", "b") if link else (None,):
                 v = VectorEdit("length", f"End {side.upper()}" if side else "Position", length_unit=self.unit,
-                               tip="World position")
+                               tip="World position", live_preview=True)
                 v.valueEdited.connect(lambda p, _i, side=side: self.move_anchor(cid, p, side))
+                v.previewEdited.connect(lambda p, _i, side=side: self.preview_anchor(cid, p, side))
+                v.previewCancelled.connect(lambda side=side: self.cancel_anchor_preview(cid, side))
                 self.bind(lambda v=v, side=side: v.setValue(self.scene.world_frame(self._con(cid), side or "a")[0]))
                 self.anchors[side or "both"] = v
                 locked.append(sec.add(v))

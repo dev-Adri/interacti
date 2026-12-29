@@ -188,6 +188,7 @@ def build_hand(side: str = "right", length: float = 0.19) -> Scene:
                          rotation=mat_to_quat(mirror @ rotation @ mirror).tolist(), color=list(SKIN), group=group,
                          mass=max(HAND_MASS * ratio ** 3 * _volume(v, f) / volume, 1e-5), friction=0.9,
                          restitution=0.0, **kw)
+        scene.assets[body.asset].trust_hulls = True
         ids[name] = body.id
         return body
 

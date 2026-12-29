@@ -5,8 +5,6 @@ import logging
 from dataclasses import dataclass, field
 
 import numpy as np
-import trimesh
-from scipy.spatial import ConvexHull, QhullError
 
 from ..geometry import body_mesh
 from ..model import Body, MeshAsset, Scene
@@ -29,6 +27,7 @@ class Shape:
 
 def _hull(points: np.ndarray) -> np.ndarray:
     """Hull vertices of a point set, thickened along directions in which it has no extent."""
+    from scipy.spatial import ConvexHull, QhullError
     points = np.asarray(points, float)
     points = points[np.all(np.isfinite(points), axis=1)]
     if not len(points):
@@ -61,6 +60,8 @@ def _is_flat(points: np.ndarray) -> bool:
 
 def _solid(vertices, faces=None):
     """(volume, centre, covariance per unit mass) or None when the surface encloses no sensible volume."""
+    import trimesh
+    from scipy.spatial import ConvexHull
     if faces is None:
         hull = ConvexHull(vertices, qhull_options="QJ")
         mesh = trimesh.Trimesh(vertices, hull.simplices).convex_hull
